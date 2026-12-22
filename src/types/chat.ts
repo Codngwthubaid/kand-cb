@@ -25,6 +25,15 @@ export interface StoredChat extends Chat {
   expiresAt: number;
 }
 
+/** Anonymous browser session id used to scope chats in MongoDB. */
+export interface SessionInfo {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export type ChatSyncStatus = "saving" | "saved" | "offline";
+
 export type ApiErrorKind =
   | "missing-key"
   | "invalid-key"
@@ -52,6 +61,8 @@ export interface SendMessageOptions {
   signal?: AbortSignal;
   /** Optional system instruction prepended to the API request (not stored). */
   systemPrompt?: string;
+  /** Called for each streamed text delta as it arrives from the API. */
+  onDelta?: (delta: string) => void;
 }
 
 export type ResponseLength = "short" | "moderate" | "detail";

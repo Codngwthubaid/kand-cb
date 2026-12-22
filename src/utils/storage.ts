@@ -1,7 +1,8 @@
 /**
- * localStorage persistence with a strict 24-hour expiry.
+ * Local chat cache with a strict 24-hour expiry.
  *
- * - No backend, no cookies, no sync.
+ * - LocalStorage is an offline-friendly cache; durable copies are synced to
+ *   MongoDB by `services/api.ts` under the browser's 24-hour session id.
  * - Every stored chat carries `expiresAt = updatedAt + CHAT_TTL_MS`.
  * - Expiry is NOT extended silently: on message activity we refresh
  *   `updatedAt`, and `expiresAt` is recomputed from the activity time, but

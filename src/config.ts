@@ -16,3 +16,6 @@ export const GROQ_REQUEST_TIMEOUT_MS = 60_000;
 
 /** Chat time-to-live: 24 hours in milliseconds. */
 export const CHAT_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Browser session lifetime: 24 hours in milliseconds. */
+export const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
