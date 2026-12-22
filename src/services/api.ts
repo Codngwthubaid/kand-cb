@@ -4,7 +4,7 @@
  * a slower older request can never overwrite a newer chat snapshot.
  */
 
-import { CHAT_TTL_MS } from "../config";
+import { API_BASE_URL, CHAT_TTL_MS } from "../config";
 import type { Message, SessionInfo, StoredChat } from "../types/chat";
 
 const API_TIMEOUT_MS = 12_000;
@@ -13,7 +13,7 @@ async function request(path: string, init: RequestInit = {}): Promise<Response> 
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
   try {
-    return await fetch(path, {
+    return await fetch(`${API_BASE_URL}${path}`, {
       ...init,
       headers: {
         ...(init.body ? { "Content-Type": "application/json" } : {}),

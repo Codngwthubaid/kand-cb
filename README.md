@@ -95,6 +95,8 @@ cp .env.example .env
 ```env
 # Client (bundled into the browser)
 VITE_GROQ_API_KEY=your_groq_api_key_here
+# Optional: public API origin when frontend and API are deployed separately
+VITE_API_BASE_URL=
 
 # Server only (never exposed to the browser)
 MONGODB_URI=mongodb://user:password@host1:27017,host2:27017,host3:27017/?ssl=true&replicaSet=atlas-xxxxxx-shard-0&authSource=admin
@@ -127,6 +129,45 @@ npm start
 ```
 
 `npm start` runs the Express server, which serves the built `dist/` frontend and the `/api` routes on the same origin.
+
+## Deploy frontend and API separately
+
+Vercel can host the Vite frontend, but **it does not run `server/index.js`**. The API server must be deployed to a Node host such as Render, Railway, Fly.io, or a VPS.
+
+### 1. Deploy the API server
+
+- Build command: `npm ci` (or `npm install`)
+- Start command: `npm start`
+- Health check: `/api/health`
+- Environment variables:
+  - `MONGODB_URI` — your MongoDB connection string
+  - `MONGODB_DB_NAME` — usually `kand_cb`
+  - `PORT` — only if the host requires it; otherwise the platform-provided value is used
+- In MongoDB Atlas, allow the host's egress IPs (or `0.0.0.0/0` for testing).
+- Confirm `https://YOUR-API-HOST/api/health` returns `{"ok":true,"db":"connected"}`.
+
+### 2. Deploy the frontend to Vercel
+
+Add these environment variables in **Vercel → Project → Settings → Environment Variables**:
+
+```env
+VITE_GROQ_API_KEY=your_groq_key
+VITE_API_BASE_URL=https://YOUR-API-HOST
+```
+
+- Use the API origin **without a trailing slash** and without `/api`.
+- `MONGODB_URI` must **not** be added to Vercel — the frontend never connects to MongoDB.
+- Vite embeds `VITE_*` values at build time, so **redeploy after changing them**.
+- If the frontend and API share a host, leave `VITE_API_BASE_URL` empty.
+
+### Troubleshooting “Offline · saved locally”
+
+This means the browser could not reach `/api/sessions` or `/api/chats`.
+
+1. Open `https://YOUR-API-HOST/api/health` directly. If it fails, the API server is not running or the Mongo connection failed.
+2. Check the browser Network tab: requests should go to `https://YOUR-API-HOST/api/...`, not `https://YOUR-VERCEL-APP.vercel.app/api/...`.
+3. Confirm `VITE_API_BASE_URL` is set in Vercel and redeploy the project.
+4. Check the API server logs and MongoDB Atlas network access rules.
 
 ## Groq API setup
 

@@ -11,6 +11,14 @@ export const GROQ_MODEL = "openai/gpt-oss-20b";
 /** OpenAI-compatible chat completions endpoint. */
 export const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 
+/**
+ * Optional API server origin when the frontend is deployed separately
+ * (for example Vercel frontend + Render API). Empty means same-origin,
+ * which is what the local Vite proxy uses.
+ */
+const configuredApiBase = (import.meta.env.VITE_API_BASE_URL ?? "").trim();
+export const API_BASE_URL = configuredApiBase.replace(/\/+$/, "");
+
 /** Request timeout in milliseconds. */
 export const GROQ_REQUEST_TIMEOUT_MS = 60_000;
 
