@@ -10,7 +10,14 @@ interface HeaderProps {
   onOpenMenu: () => void;
 }
 
-export function Header({ resolvedTheme, sidebarExpanded, onToggleTheme, onNewChat, onOpenSettings, onOpenMenu }: HeaderProps) {
+export function Header({
+  resolvedTheme,
+  sidebarExpanded,
+  onToggleTheme,
+  onNewChat,
+  onOpenSettings,
+  onOpenMenu,
+}: HeaderProps) {
   return (
     <header className="app-header">
       <button
@@ -26,20 +33,23 @@ export function Header({ resolvedTheme, sidebarExpanded, onToggleTheme, onNewCha
 
       <div className="brand">
         <span className="brand-icon" aria-hidden="true">
-          <Sparkles size={18} />
+          <Sparkles size={19} />
         </span>
-        <h1 className="brand-title">Kand - CB</h1>
+        <div className="brand-copy">
+          <h1 className="brand-title">Kand - CB</h1>
+          <span className="brand-subtitle">AI chat workspace</span>
+        </div>
       </div>
 
       <div className="header-actions">
         <button
           type="button"
-          className="btn btn-ghost btn-sm header-new-chat"
+          className="btn btn-secondary btn-sm header-new-chat"
           onClick={onNewChat}
           aria-label="Start a new chat"
         >
           <Plus size={15} aria-hidden="true" />
-          <span className="header-new-chat-label">New Chat</span>
+          <span className="header-new-chat-label">New chat</span>
         </button>
         <button
           type="button"

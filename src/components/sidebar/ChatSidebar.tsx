@@ -1,28 +1,63 @@
-import { Plus, ShieldCheck } from "lucide-react";
-import type { StoredChat } from "../../types/chat";
+import { CloudCheck, CloudOff, CloudUpload, Plus } from "lucide-react";
+import type { ChatSyncStatus, StoredChat } from "../../types/chat";
 import { ChatHistoryItem } from "./ChatHistoryItem";
 
 interface ChatSidebarProps {
   chats: StoredChat[];
   activeChatId: string | null;
+  syncStatus?: ChatSyncStatus;
   onNewChat: () => void;
   onSelect: (id: string) => void;
+  onRename: (id: string, title: string) => void;
   onDelete: (id: string) => void;
 }
 
-export function ChatSidebar({ chats, activeChatId, onNewChat, onSelect, onDelete }: ChatSidebarProps) {
+function SyncLabel({ status }: { status: ChatSyncStatus }) {
+  if (status === "saving") {
+    return (
+      <>
+        <CloudUpload size={15} aria-hidden="true" className="sync-icon sync-icon-saving" />
+        <span>Saving to database…</span>
+      </>
+    );
+  }
+  if (status === "offline") {
+    return (
+      <>
+        <CloudOff size={15} aria-hidden="true" className="sync-icon sync-icon-offline" />
+        <span>Offline · saved locally</span>
+      </>
+    );
+  }
+  return (
+    <>
+      <CloudCheck size={15} aria-hidden="true" className="sync-icon sync-icon-saved" />
+      <span>Saved to database</span>
+    </>
+  );
+}
+
+export function ChatSidebar({
+  chats,
+  activeChatId,
+  syncStatus = "saved",
+  onNewChat,
+  onSelect,
+  onRename,
+  onDelete,
+}: ChatSidebarProps) {
   return (
     <aside className="sidebar" aria-label="Chat history">
       <button type="button" className="btn btn-primary new-chat-btn" onClick={onNewChat}>
-        <Plus size={16} aria-hidden="true" />
-        New Chat
+        <Plus size={17} aria-hidden="true" />
+        New chat
       </button>
 
       {chats.length === 0 ? (
-        <p className="history-empty">No saved chats yet. Start a new conversation.</p>
+        <p className="history-empty">No chats yet. Start a new conversation and it will appear here.</p>
       ) : (
-        <nav aria-label="Previous conversations">
-          <p className="history-heading">Today</p>
+        <nav className="history-nav" aria-label="Previous conversations">
+          <p className="history-heading">Recent chats</p>
           <ul className="history-list">
             {chats.map((chat) => (
               <ChatHistoryItem
@@ -32,6 +67,7 @@ export function ChatSidebar({ chats, activeChatId, onNewChat, onSelect, onDelete
                 updatedAt={chat.updatedAt}
                 active={chat.id === activeChatId}
                 onSelect={onSelect}
+                onRename={onRename}
                 onDelete={onDelete}
               />
             ))}
@@ -39,9 +75,9 @@ export function ChatSidebar({ chats, activeChatId, onNewChat, onSelect, onDelete
         </nav>
       )}
 
-      <div className="sidebar-footer">
-        <ShieldCheck size={14} aria-hidden="true" />
-        <span>Local only · auto-deletes after 24h</span>
+      <div className="sidebar-footer" title="Every chat and AI reply is stored in MongoDB under your session ID">
+        <SyncLabel status={syncStatus} />
+        <span className="sidebar-footer-sub">Session · 24h</span>
       </div>
     </aside>
   );

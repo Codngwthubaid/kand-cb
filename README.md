@@ -1,6 +1,6 @@
-# Kand - CB — Text-only Groq Chatbot
+# Kand - CB — Document-style AI Chat Workspace
 
-A production-quality, **frontend-only** text chatbot built with **React + TypeScript + Vite** and the **Groq API** (OpenAI-compatible Chat Completions). No backend, no accounts, no database. Chats persist in `localStorage` and auto-delete after **24 hours**.
+A clean, Google Docs-inspired text chatbot built with **React + TypeScript + Vite**, the **Groq API** (OpenAI-compatible Chat Completions), and a small **Express + MongoDB** API that stores every chat and AI reply for each browser session.
 
 ## Features
 
@@ -11,27 +11,31 @@ A production-quality, **frontend-only** text chatbot built with **React + TypeSc
 - Stop-generation (request cancellation)
 - Friendly error cards with Retry (invalid key, quota, rate limit, network, timeout, empty/blocked response)
 - Empty state with clickable suggestion prompts
-- Auto-growing composer: `Enter` sends, `Shift+Enter` newline, char limit (4000), touch-friendly
+- Auto-growing composer: `Enter` sends, `Shift+Enter` newline, answer-length chips (Short / Moderate / Detail)
 - Copy response button with "Copied ✓" feedback
 - Smart auto-scroll (doesn't yank you if you scrolled up)
 - Chat history sidebar → drawer on mobile; open / delete / new chat
 - Local auto-titles from the first user message (no extra API call)
 - Relative timestamps ("Just now", "5 min ago", "Today")
-- Dark / light / system theme, persisted locally
-- Responsive: phones, tablets, laptops, desktops, large screens
+- **Light blue + black UI** inspired by Google Docs, with **light / dark / system** themes
+- **Responsive** for phones, tablets, laptops, desktops, and large screens
 - Accessible: semantic HTML, ARIA labels, focus states, screen-reader loading states, keyboard navigation
+- **MongoDB persistence** keyed by an anonymous 24-hour browser session id
 
 ## Tech stack
 
 - React 19 + TypeScript (strict) + Vite
 - `react-markdown` + `remark-gfm` for Markdown
 - `lucide-react` for icons
-- Browser `localStorage` only
-- Plain modern CSS (CSS variables for theming, no framework)
+- Express 4 + official `mongodb` driver + `dotenv` (API server)
+- Browser `localStorage` as an offline-friendly cache
+- Plain modern CSS (CSS variables for light/dark theming, no framework)
 
 ## Project structure
 
 ```text
+server/
+└── index.js               # Express API + MongoDB persistence (serves dist in production)
 src/
 ├── components/
 │   ├── chat/
@@ -49,7 +53,8 @@ src/
 │       ├── MobileDrawer.tsx
 │       └── SettingsModal.tsx
 ├── services/
-│   └── groq.ts            # Groq API logic only (no UI)
+│   ├── groq.ts            # Groq API logic only (no UI)
+│   └── api.ts             # MongoDB API client (sessions, chats, messages)
 ├── hooks/
 │   ├── useChat.ts
 │   ├── useLocalStorage.ts
@@ -57,8 +62,10 @@ src/
 ├── types/
 │   └── chat.ts
 ├── utils/
-│   ├── storage.ts         # localStorage + 24h expiry
+│   ├── storage.ts         # localStorage cache + 24h expiry
+│   ├── session.ts         # anonymous 24h browser session id
 │   ├── chatTitle.ts
+│   ├── responseLength.ts
 │   └── date.ts
 ├── config.ts              # GROQ_MODEL lives here (single place)
 ├── App.tsx
@@ -66,7 +73,7 @@ src/
 └── index.css
 ```
 
-The model name is defined once in `src/config.ts` as `GROQ_MODEL` (currently `openai/gpt-oss-20b`). To switch models, edit only that value. (Tip: `GET https://api.groq.com/openai/v1/models` returns the live list — Groq retires models regularly.)
+The model name is defined once in `src/config.ts` as `GROQ_MODEL` (currently `openai/gpt-oss-20b`). To switch models, edit only that value.
 
 ## Installation
 
@@ -76,7 +83,7 @@ npm install
 
 ## Environment setup
 
-Copy the example file and add your key:
+Copy the example file and add your keys:
 
 ```bash
 # Windows (PowerShell)
@@ -86,10 +93,16 @@ cp .env.example .env
 ```
 
 ```env
-VITE_GROQ_API_KEY=your_api_key_here
+# Client (bundled into the browser)
+VITE_GROQ_API_KEY=your_groq_api_key_here
+
+# Server only (never exposed to the browser)
+MONGODB_URI=mongodb://user:password@host1:27017,host2:27017,host3:27017/?ssl=true&replicaSet=atlas-xxxxxx-shard-0&authSource=admin
+MONGODB_DB_NAME=kand_cb
+PORT=8787
 ```
 
-`.env` is git-ignored (never commit it). You can also set a per-browser override in the app under **Settings → Groq API** (stored only in that browser's `localStorage`); the override takes precedence over the env var.
+`.env` is git-ignored (never commit it).
 
 ## Run locally
 
@@ -97,40 +110,60 @@ VITE_GROQ_API_KEY=your_api_key_here
 npm run dev
 ```
 
-## Build
+This starts both the Express API (`http://localhost:8787`) and the Vite dev server (which proxies `/api` to the API).
+
+You can also run them separately:
+
+```bash
+npm run dev:server
+npm run dev:web
+```
+
+## Build & production
 
 ```bash
 npm run build
+npm start
 ```
 
-Type-check is part of the build (`tsc -b && vite build`).
+`npm start` runs the Express server, which serves the built `dist/` frontend and the `/api` routes on the same origin.
 
 ## Groq API setup
 
 1. Go to the [Groq console](https://console.groq.com/).
 2. Sign in and open **API Keys** → **Create API Key**.
-3. Copy the key (it starts with `gsk_`) into your `.env` as `VITE_GROQ_API_KEY`.
+3. Copy the key (starts with `gsk_`) into `.env` as `VITE_GROQ_API_KEY`.
 4. (Recommended) Set spend/rate limits on the key in the Groq console and monitor usage.
-5. Restart `npm run dev` after changing `.env` (Vite embeds env vars at build/dev-start time).
+5. Restart `npm run dev` after changing `.env`.
+
+## MongoDB persistence (session-scoped)
+
+- There are no user accounts. On first load the browser generates a random **session id** stored in `localStorage` for **24 hours**.
+- Every chat and every message (user prompts **and** AI responses) is saved to MongoDB with that `sessionId`.
+- Collections:
+  - `sessions` — `{ sessionId, createdAt, updatedAt, lastSeenAt, expiresAt, userAgent }`
+  - `chats` — `{ sessionId, chatId, title, createdAt, updatedAt, expiresAt, syncedAt }`
+  - `messages` — `{ sessionId, chatId, messageId, role, text, createdAt, position, syncedAt }`
+- API routes:
+  - `POST /api/sessions` — register/refresh the session
+  - `GET /api/chats?sessionId=...` — all chats + messages for a session
+  - `PUT /api/chats/:chatId` — upsert a chat and sync its messages
+  - `POST /api/chats/:chatId/messages` — append/update a single message
+  - `DELETE /api/chats/:chatId?sessionId=...` — delete one chat + its messages
+  - `DELETE /api/chats?sessionId=...` — delete all chats for a session
+  - `GET /api/health` — health check
+- After 24 hours the browser rotates to a fresh session id. Previous chats stay in MongoDB under their original session id.
+- `localStorage` remains as an offline cache; if the API is unreachable the UI shows "Offline · saved locally" and resyncs on the next message.
+- **Settings → Delete all chats** removes the session's chats from both MongoDB and local storage.
 
 ## Important security warning
 
-> `VITE_GROQ_API_KEY` is **bundled into the client JavaScript** and is visible to anyone who opens your site. A Vite `VITE_*` variable is configuration, **not a secret**. This is acceptable here only because the project is intentionally frontend-only with no backend.
+> `VITE_GROQ_API_KEY` is **bundled into the client JavaScript** and is visible to anyone who opens your site. A Vite `VITE_*` variable is configuration, **not** a secret. Set tight spend/rate limits and rotate the key if it leaks.
 >
-> For anything beyond a demo / personal use:
-> - Put Groq calls behind your own backend or proxy that holds the key.
-> - Set tight spend/rate limits, monitor usage, and rotate the key if it leaks.
-
-## Data storage (24-hour expiry)
-
-- Chats are stored **only** in `localStorage` under `ai-chatbot.chats.v1`. No database, no backend, no cookies, no sync.
-- Each chat stores `createdAt`, `updatedAt`, and `expiresAt = updatedAt + 24h`.
-- On every app start **and** on every read/write, expired chats (`expiresAt <= now`) are purged.
-- Sending/receiving a message refreshes `updatedAt`/`expiresAt` from that moment (a sliding 24h window from last activity) — expiry is never extended silently beyond 24h after the last update.
-- Deleting a chat removes it from `localStorage` immediately. **Settings → Delete all chats** wipes everything.
-- The UI shows: *"Chats are stored locally and automatically deleted after 24 hours."*
+> `MONGODB_URI` is server-only and never sent to the browser. Keep `.env` out of version control and rotate database credentials if they are shared publicly.
 
 ## Code quality
 
-- `npm run build` passes (strict TS, no `any` in app code, no TODO placeholders in core flows).
-- Responsibilities are separated: `services/groq.ts` never touches UI; components never call `fetch` directly.
+- `npm run build` passes (strict TS, no `any` in app code).
+- `npm run lint` passes.
+- Responsibilities are separated: `services/groq.ts` never touches UI; components never call `fetch` directly (API calls live in `services/api.ts`).

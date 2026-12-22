@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, MessageCircleQuestion, RotateCcw, X } from "lucide-react";
 import type { FriendlyError, Message } from "../../types/chat";
 import { MessageBubble } from "./MessageBubble";
@@ -10,6 +10,8 @@ interface MessageListProps {
   error: FriendlyError | null;
   onRetry: () => void;
   onRegenerate: () => void;
+  onEditMessage: (messageId: string, text: string) => void;
+  onAskAgain: (messageId: string) => void;
   onDismissError: () => void;
   onAskAboutSelection: (text: string) => void;
 }
@@ -28,11 +30,14 @@ export function MessageList({
   error,
   onRetry,
   onRegenerate,
+  onEditMessage,
+  onAskAgain,
   onDismissError,
   onAskAboutSelection,
 }: MessageListProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickRef = useRef(true);
+  const wasGeneratingRef = useRef(isGenerating);
   const [askSel, setAskSel] = useState<AskSelection | null>(null);
 
   const handleScroll = (): void => {
@@ -43,7 +48,19 @@ export function MessageList({
     setAskSel(null);
   };
 
+  // When a new reply starts (send, edit, ask again, regenerate), follow it
+  // even if the user had scrolled up previously.
   useEffect(() => {
+    if (isGenerating && !wasGeneratingRef.current) {
+      stickRef.current = true;
+      const el = scrollRef.current;
+      if (el) el.scrollTop = el.scrollHeight;
+    }
+    wasGeneratingRef.current = isGenerating;
+  }, [isGenerating]);
+
+  // Pin to the bottom before paint so streaming text never visibly lags.
+  useLayoutEffect(() => {
     if (stickRef.current) {
       const el = scrollRef.current;
       if (el) el.scrollTop = el.scrollHeight;
@@ -97,6 +114,10 @@ export function MessageList({
     return null;
   })();
 
+  const lastMessage = messages[messages.length - 1];
+  const streamingMessageId =
+    isGenerating && lastMessage?.role === "model" ? lastMessage.id : null;
+
   return (
     <div
       ref={scrollRef}
@@ -114,11 +135,14 @@ export function MessageList({
             message={m}
             isLastAi={m.id === lastAiId}
             isGenerating={isGenerating}
+            isStreaming={m.id === streamingMessageId}
             onRegenerate={onRegenerate}
+            onEdit={onEditMessage}
+            onAskAgain={onAskAgain}
           />
         ))}
 
-        {isGenerating && <MessageSkeleton />}
+        {isGenerating && !streamingMessageId && <MessageSkeleton />}
 
         {error && (
           <div className="error-card" role="alert">

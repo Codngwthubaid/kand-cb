@@ -1,13 +1,11 @@
 import { useCallback, useState } from "react";
 import { ChatContainer } from "./components/chat/ChatContainer";
 import { Header } from "./components/layout/Header";
-import { MarqueeBanner } from "./components/layout/MarqueeBanner";
 import { MobileDrawer } from "./components/layout/MobileDrawer";
 import { SettingsModal } from "./components/layout/SettingsModal";
 import { ChatSidebar } from "./components/sidebar/ChatSidebar";
 import { useChat } from "./hooks/useChat";
 import { useTheme } from "./hooks/useTheme";
-import { loadChats } from "./utils/storage";
 
 function isMobileViewport(): boolean {
   return (
@@ -56,19 +54,17 @@ export default function App() {
   }, []);
 
   const handleChatsCleared = useCallback(() => {
-    // Force a reload of the (now empty) store by re-selecting nothing.
-    chat.newChat();
-    // loadChats purges; trigger state refresh through a fresh read.
-    void loadChats();
-    window.location.reload();
+    chat.clearAllChats();
   }, [chat]);
 
   const sidebar = (
     <ChatSidebar
       chats={chat.chats}
       activeChatId={chat.activeChatId}
+      syncStatus={chat.syncStatus}
       onNewChat={handleNewChat}
       onSelect={handleSelect}
+      onRename={chat.renameChat}
       onDelete={chat.deleteChat}
     />
   );
@@ -83,7 +79,6 @@ export default function App() {
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenMenu={handleMenu}
       />
-      <MarqueeBanner />
       <div className="app-body">
         <div className={`sidebar-desktop${sidebarCollapsed ? " hidden" : ""}`}>{sidebar}</div>
         <ChatContainer
@@ -98,6 +93,9 @@ export default function App() {
           onStop={chat.stopGeneration}
           onRetry={chat.retry}
           onRegenerate={chat.regenerate}
+          onEditMessage={chat.editUserMessage}
+          onAskAgain={chat.askAgain}
+          onRenameChat={chat.renameChat}
           onDismissError={chat.clearError}
           onAskAboutSelection={handleAskAboutSelection}
         />
@@ -108,6 +106,8 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         themePreference={preference}
+        sessionId={chat.session.id}
+        syncStatus={chat.syncStatus}
         onThemeChange={setPreference}
         onClose={() => setSettingsOpen(false)}
         onChatsCleared={handleChatsCleared}

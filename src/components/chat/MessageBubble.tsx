@@ -1,8 +1,9 @@
-import { memo, useCallback, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Bot, Check, Copy, RotateCcw, User } from "lucide-react";
+import { Bot, Check, Copy, Pencil, RotateCcw, User } from "lucide-react";
 import type { Message } from "../../types/chat";
+import { copyText } from "../../utils/clipboard";
 import { formatClockTime, formatFullDateTime } from "../../utils/date";
 
 interface MessageBubbleProps {
@@ -10,20 +11,21 @@ interface MessageBubbleProps {
   /** True for the latest AI reply — enables the regenerate action. */
   isLastAi?: boolean;
   isGenerating?: boolean;
+  /** True while this AI reply is still being streamed/revealed. */
+  isStreaming?: boolean;
   onRegenerate?: () => void;
+  onEdit?: (messageId: string, text: string) => void;
+  onAskAgain?: (messageId: string) => void;
 }
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
 
   const copy = useCallback(async () => {
-    try {
-      await navigator.clipboard.writeText(code);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // clipboard unavailable — ignore
-    }
+    const ok = await copyText(code);
+    if (!ok) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   }, [code]);
 
   return (
@@ -92,33 +94,157 @@ export const MessageBubble = memo(function MessageBubble({
   message,
   isLastAi = false,
   isGenerating = false,
+  isStreaming = false,
   onRegenerate,
+  onEdit,
+  onAskAgain,
 }: MessageBubbleProps) {
   const [copied, setCopied] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(message.text);
+  const editRef = useRef<HTMLTextAreaElement>(null);
   const isUser = message.role === "user";
 
+  useEffect(() => {
+    if (!editing) return;
+    const el = editRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, [editing]);
+
+  useEffect(() => {
+    if (!editing) return;
+    const el = editRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+  }, [editing, draft]);
+
   const copyResponse = useCallback(async () => {
-    try {
-      await navigator.clipboard.writeText(message.text);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore
-    }
+    const ok = await copyText(message.text);
+    if (!ok) return;
+    setCopied(true);
+    window.setTimeout(() => setCopied(false), 1600);
   }, [message.text]);
 
+  const startEdit = useCallback(() => {
+    setDraft(message.text);
+    setEditing(true);
+  }, [message.text]);
+
+  const cancelEdit = useCallback(() => {
+    setDraft(message.text);
+    setEditing(false);
+  }, [message.text]);
+
+  const saveEdit = useCallback(() => {
+    const next = draft.trim();
+    if (!next) return;
+    setEditing(false);
+    onEdit?.(message.id, next);
+  }, [draft, message.id, onEdit]);
+
   if (isUser) {
+    if (editing && onEdit) {
+      return (
+        <div className="message-row user">
+          <div className="bubble bubble-user bubble-user-editing">
+            <textarea
+              ref={editRef}
+              className="edit-textarea"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  saveEdit();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancelEdit();
+                }
+              }}
+              aria-label="Edit your question"
+              rows={1}
+            />
+            <div className="edit-actions">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={cancelEdit}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={saveEdit}
+                disabled={!draft.trim() || isGenerating}
+              >
+                Save &amp; ask
+              </button>
+            </div>
+          </div>
+          <div className="avatar avatar-user" aria-hidden="true">
+            <User size={18} />
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="message-row user">
-        <div className="bubble bubble-user">
-          <p className="message-text">{message.text}</p>
-          <time
-            className="timestamp"
-            dateTime={new Date(message.createdAt).toISOString()}
-            title={formatFullDateTime(message.createdAt)}
-          >
-            {formatClockTime(message.createdAt)}
-          </time>
+        <div className="user-message-wrap">
+          <div className="bubble bubble-user">
+            <p className="message-text">{message.text}</p>
+            <time
+              className="timestamp"
+              dateTime={new Date(message.createdAt).toISOString()}
+              title={formatFullDateTime(message.createdAt)}
+            >
+              {formatClockTime(message.createdAt)}
+            </time>
+          </div>
+          <div className="user-actions">
+            <button
+              type="button"
+              className="action-btn"
+              onClick={copyResponse}
+              aria-label={copied ? "Question copied" : "Copy question"}
+              title={copied ? "Copied" : "Copy question"}
+            >
+              {copied ? (
+                <Check size={14} aria-hidden="true" />
+              ) : (
+                <Copy size={14} aria-hidden="true" />
+              )}
+            </button>
+            {onEdit && (
+              <button
+                type="button"
+                className="action-btn"
+                onClick={startEdit}
+                disabled={isGenerating}
+                aria-label="Edit question"
+                title="Edit question"
+              >
+                <Pencil size={14} aria-hidden="true" />
+              </button>
+            )}
+            {onAskAgain && (
+              <button
+                type="button"
+                className="action-btn"
+                onClick={() => onAskAgain(message.id)}
+                disabled={isGenerating}
+                aria-label="Ask this question again"
+                title="Ask again"
+              >
+                <RotateCcw size={14} aria-hidden="true" />
+              </button>
+            )}
+            {copied && (
+              <span className="copied-hint" aria-hidden="true">
+                Copied ✓
+              </span>
+            )}
+          </div>
         </div>
         <div className="avatar avatar-user" aria-hidden="true">
           <User size={18} />
@@ -132,7 +258,7 @@ export const MessageBubble = memo(function MessageBubble({
       <div className="avatar avatar-ai" aria-hidden="true">
         <Bot size={16} />
       </div>
-      <div className="bubble bubble-ai">
+      <div className={`bubble bubble-ai${isStreaming ? " streaming" : ""}`}>
         <AiMarkdown text={message.text} />
         <div className="ai-actions">
           <button

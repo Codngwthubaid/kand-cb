@@ -86,23 +86,6 @@ export function ChatInput({
           submit();
         }}
       >
-        <div className="composer-footer">
-          <div className="segmented length-seg" role="radiogroup" aria-label="Answer length">
-            {LENGTH_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                role="radio"
-                aria-checked={length === opt.value}
-                className={`segmented-btn${length === opt.value ? " active" : ""}`}
-                onClick={() => onLengthChange(opt.value)}
-                title={opt.hint}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
         <label htmlFor="chat-input" className="sr-only">
           Type your message. Press Enter to send, Shift plus Enter for a new line.
         </label>
@@ -110,7 +93,7 @@ export function ChatInput({
           id="chat-input"
           ref={textareaRef}
           className="composer-textarea"
-          placeholder="Type your message..."
+          placeholder="Ask anything…"
           rows={1}
           value={value}
           disabled={disabled}
@@ -130,7 +113,7 @@ export function ChatInput({
             aria-label="Stop generating response"
             title="Stop generating"
           >
-            <Square size={16} aria-hidden="true" />
+            <Square size={15} aria-hidden="true" />
             <span>Stop</span>
           </button>
         ) : (
@@ -141,10 +124,28 @@ export function ChatInput({
             aria-label="Send message"
             title="Send message"
           >
-            <Send size={16} aria-hidden="true" />
+            <Send size={15} aria-hidden="true" />
             <span>Send</span>
           </button>
         )}
+        <div className="composer-footer">
+          <div className="segmented length-seg" role="radiogroup" aria-label="Answer length">
+            {LENGTH_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                role="radio"
+                aria-checked={length === opt.value}
+                className={`segmented-btn${length === opt.value ? " active" : ""}`}
+                onClick={() => onLengthChange(opt.value)}
+                title={opt.hint}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <span className="composer-hint">Enter to send · Shift+Enter for a new line</span>
+        </div>
       </form>
     </div>
   );
