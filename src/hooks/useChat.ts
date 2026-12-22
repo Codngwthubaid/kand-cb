@@ -1,9 +1,31 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  clearChatsRemote,
+  deleteChatRemote,
+  fetchSessionChats,
+  registerSession,
+  upsertChatRemote,
+} from "../services/api";
 import { sendGroqMessage, toFriendlyErrorFromUnknown } from "../services/groq";
-import type { Chat, FriendlyError, Message, ResponseLength, StoredChat } from "../types/chat";
+import type {
+  Chat,
+  ChatSyncStatus,
+  FriendlyError,
+  Message,
+  ResponseLength,
+  SessionInfo,
+  StoredChat,
+} from "../types/chat";
 import { generateChatTitle, createId } from "../utils/chatTitle";
 import { LENGTH_STORAGE_KEY, readResponseLength, systemPromptFor } from "../utils/responseLength";
-import { loadChats, saveChats, toStoredChat, touchChat } from "../utils/storage";
+import { getOrCreateSession } from "../utils/session";
+import {
+  clearAllChats as clearStoredChats,
+  loadChats,
+  saveChats,
+  toStoredChat,
+  touchChat,
+} from "../utils/storage";
 
 interface UseChatResult {
   chats: StoredChat[];
@@ -14,13 +36,19 @@ interface UseChatResult {
   lastFailedPrompt: string | null;
   responseLength: ResponseLength;
   setResponseLength: (length: ResponseLength) => void;
+  session: SessionInfo;
+  syncStatus: ChatSyncStatus;
   sendMessage: (text: string) => Promise<void>;
   retry: () => Promise<void>;
   regenerate: () => Promise<void>;
+  editUserMessage: (messageId: string, text: string) => void;
+  askAgain: (messageId: string) => void;
+  renameChat: (id: string, title: string) => void;
   stopGeneration: () => void;
   newChat: () => void;
   selectChat: (id: string) => void;
   deleteChat: (id: string) => void;
+  clearAllChats: () => void;
   clearError: () => void;
 }
 
@@ -30,22 +58,110 @@ function emptyChat(): Chat {
 }
 
 export function useChat(): UseChatResult {
+  // Resolve the anonymous 24-hour session once per app load. If the previous
+  // session expired, getOrCreateSession starts clean locally (old chats remain
+  // in MongoDB under the old session id).
+  const [session] = useState<SessionInfo>(() => getOrCreateSession().session);
+
   const [chats, setChats] = useState<StoredChat[]>(() => loadChats());
+  const chatsRef = useRef<StoredChat[]>(chats);
+
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState<FriendlyError | null>(null);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
   const [responseLength, setResponseLengthState] = useState<ResponseLength>(readResponseLength);
+  const [syncStatus, setSyncStatus] = useState<ChatSyncStatus>("saving");
+  const pendingSyncsRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
   /** Length used by the most recent request — retry/regenerate reuse it. */
   const lastLengthRef = useRef<ResponseLength>(readResponseLength());
 
-  // `loadChats()` purges expired chats on every read and `saveChats()` purges
-  // on every write, so expiry is enforced without a mount effect.
-
-  const persist = useCallback((next: StoredChat[]) => {
-    setChats(saveChats(next));
+  const updateChats = useCallback((updater: (prev: StoredChat[]) => StoredChat[]) => {
+    const saved = saveChats(updater(chatsRef.current));
+    chatsRef.current = saved;
+    setChats(saved);
+    return saved;
   }, []);
+
+  const trackSync = useCallback((task: Promise<void>) => {
+    pendingSyncsRef.current += 1;
+    setSyncStatus("saving");
+    task.then(
+      () => {
+        pendingSyncsRef.current = Math.max(0, pendingSyncsRef.current - 1);
+        if (pendingSyncsRef.current === 0) setSyncStatus("saved");
+      },
+      () => {
+        pendingSyncsRef.current = Math.max(0, pendingSyncsRef.current - 1);
+        if (pendingSyncsRef.current === 0) setSyncStatus("offline");
+      },
+    );
+  }, []);
+
+  const syncChat = useCallback(
+    (chat: StoredChat) => {
+      trackSync(upsertChatRemote(session.id, chat, session.expiresAt));
+    },
+    [session.expiresAt, session.id, trackSync],
+  );
+
+  // On load: register the session, pull any remote chats for it, merge with
+  // local chats, and upload anything that only exists locally.
+  useEffect(() => {
+    let cancelled = false;
+    let released = false;
+    pendingSyncsRef.current += 1;
+
+    // Release this effect's pending slot exactly once. On StrictMode's
+    // setup → cleanup → setup cycle the stale run releases in cleanup so a
+    // late response can't leave the status stuck on "Saving…".
+    const releasePending = (): void => {
+      if (released) return;
+      released = true;
+      pendingSyncsRef.current = Math.max(0, pendingSyncsRef.current - 1);
+    };
+
+    (async () => {
+      let ok = false;
+      try {
+        await registerSession(session);
+        const remoteChats = await fetchSessionChats(session.id);
+        if (cancelled) return;
+
+        const byId = new Map<string, StoredChat>();
+        for (const remote of remoteChats) byId.set(remote.id, remote);
+
+        const toUpload: StoredChat[] = [];
+        for (const local of chatsRef.current) {
+          const remote = byId.get(local.id);
+          if (!remote || local.updatedAt > remote.updatedAt) {
+            byId.set(local.id, local);
+            toUpload.push(local);
+          }
+        }
+
+        updateChats(() => Array.from(byId.values()));
+        for (const chat of toUpload) {
+          trackSync(upsertChatRemote(session.id, chat, session.expiresAt));
+        }
+        ok = true;
+      } catch {
+        // Offline or API unavailable — local chats keep working.
+        ok = false;
+      } finally {
+        releasePending();
+        if (!cancelled && pendingSyncsRef.current === 0) {
+          setSyncStatus(ok ? "saved" : "offline");
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      releasePending();
+    };
+  }, [session, trackSync, updateChats]);
 
   const activeChat = useMemo(
     () => chats.find((c) => c.id === activeChatId) ?? null,
@@ -68,43 +184,191 @@ export function useChat(): UseChatResult {
       abortRef.current = controller;
       setIsGenerating(true);
       setError(null);
+
+      const aiMessageId = createId();
+      const aiCreatedAt = Date.now();
+      let fullText = "";
+      let pending = "";
+      let started = false;
+      let finalized = false;
+      let stoppedByUser = false;
+      let networkComplete = false;
+      let timer: number | null = null;
+      let lastPersistAt = 0;
+      let drainResolver: (() => void) | null = null;
+
+      const stopTimer = (): void => {
+        if (timer !== null) {
+          window.clearInterval(timer);
+          timer = null;
+        }
+      };
+
+      const ensureMessageStarted = (): void => {
+        if (started) return;
+        const target = chatsRef.current.find((c) => c.id === chatId);
+        if (!target) return;
+        started = true;
+        const placeholder: Message = {
+          id: aiMessageId,
+          role: "model",
+          text: "",
+          createdAt: aiCreatedAt,
+        };
+        const updated: StoredChat = {
+          ...target,
+          messages: [...target.messages, placeholder],
+        };
+        updateChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
+      };
+
+      const applyStreamingText = (text: string): void => {
+        const next = chatsRef.current.map((chat) => {
+          if (chat.id !== chatId) return chat;
+          return {
+            ...chat,
+            messages: chat.messages.map((m) =>
+              m.id === aiMessageId ? { ...m, text } : m,
+            ),
+          };
+        });
+        chatsRef.current = next;
+        setChats(next);
+        const now = Date.now();
+        if (now - lastPersistAt > 500) {
+          saveChats(next);
+          lastPersistAt = now;
+        }
+      };
+
+      const finalize = (text: string): void => {
+        if (finalized) return;
+        stopTimer();
+        const cleanText = text.trim();
+        const target = chatsRef.current.find((c) => c.id === chatId);
+        if (!target) {
+          finalized = true;
+          return;
+        }
+        const hasMessage = target.messages.some((m) => m.id === aiMessageId);
+        if (!hasMessage && !cleanText) {
+          finalized = true;
+          return;
+        }
+        finalized = true;
+        const messages = hasMessage
+          ? target.messages.map((m) => (m.id === aiMessageId ? { ...m, text: cleanText } : m))
+          : [
+              ...target.messages,
+              { id: aiMessageId, role: "model" as const, text: cleanText, createdAt: aiCreatedAt },
+            ];
+        const updated: StoredChat = touchChat({ ...target, messages });
+        updateChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
+        syncChat(updated);
+      };
+
+      const discard = (): void => {
+        if (finalized) return;
+        stopTimer();
+        finalized = true;
+        if (!started) return;
+        const target = chatsRef.current.find((c) => c.id === chatId);
+        if (!target) return;
+        if (!target.messages.some((m) => m.id === aiMessageId)) return;
+        const updated: StoredChat = {
+          ...target,
+          messages: target.messages.filter((m) => m.id !== aiMessageId),
+        };
+        updateChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
+      };
+
+      const tick = (): void => {
+        if (stoppedByUser) return;
+        if (pending.length > 0) {
+          if (!started) ensureMessageStarted();
+          // Adaptive speed: smooth character-by-character when chunks are
+          // small, catches up quickly when a long response arrives at once.
+          const count = Math.min(12, Math.max(1, Math.ceil(pending.length / 25)));
+          pending = pending.slice(count);
+          const revealed = fullText.slice(0, fullText.length - pending.length);
+          applyStreamingText(revealed);
+        }
+        if (pending.length === 0) {
+          stopTimer();
+          if (networkComplete && drainResolver) {
+            const resolveDrain = drainResolver;
+            drainResolver = null;
+            resolveDrain();
+          }
+        }
+      };
+
+      const startTimer = (): void => {
+        if (timer === null && !stoppedByUser) {
+          timer = window.setInterval(tick, 16);
+        }
+      };
+
+      const onAbort = (): void => {
+        stoppedByUser = true;
+        stopTimer();
+        if (drainResolver) {
+          const resolveDrain = drainResolver;
+          drainResolver = null;
+          resolveDrain();
+        }
+      };
+      controller.signal.addEventListener("abort", onAbort);
+
+      const pushDelta = (delta: string): void => {
+        fullText += delta;
+        pending += delta;
+        startTimer();
+      };
+
       try {
-        const replyText = await sendGroqMessage(promptText, historyForApi, {
+        await sendGroqMessage(promptText, historyForApi, {
           signal: controller.signal,
           systemPrompt: systemPromptFor(length),
+          onDelta: pushDelta,
         });
-        const aiMessage: Message = {
-          id: createId(),
-          role: "model",
-          text: replyText,
-          createdAt: Date.now(),
-        };
-        setChats((prev) => {
-          const target = prev.find((c) => c.id === chatId);
-          if (!target) return prev;
-          const updated: StoredChat = touchChat({
-            ...target,
-            messages: [...target.messages, aiMessage],
-          });
-          const next = prev.map((c) => (c.id === chatId ? updated : c));
-          return saveChats(next);
-        });
+        networkComplete = true;
+
+        if (!stoppedByUser) {
+          if (pending.length > 0) {
+            await new Promise<void>((resolve) => {
+              drainResolver = resolve;
+              startTimer();
+            });
+          }
+          if (!started && fullText) {
+            ensureMessageStarted();
+          }
+          finalize(fullText);
+        } else {
+          finalize(fullText);
+        }
         setLastFailedPrompt(null);
       } catch (err) {
         const friendly = toFriendlyErrorFromUnknown(err);
-        if (friendly.kind === "aborted") {
-          // Stopped by the user — keep the user message, show no error card.
+        if (friendly.kind === "aborted" || stoppedByUser) {
+          // Stopped by the user — keep any partial reply, show no error card.
+          finalize(fullText);
           setLastFailedPrompt(null);
           return;
         }
+        // Error: discard the partial AI message so Retry can resend cleanly.
+        discard();
         setError(friendly);
         setLastFailedPrompt(promptText);
       } finally {
-        abortRef.current = null;
+        controller.signal.removeEventListener("abort", onAbort);
+        stopTimer();
+        if (abortRef.current === controller) abortRef.current = null;
         setIsGenerating(false);
       }
     },
-    [],
+    [syncChat, updateChats],
   );
 
   const sendMessage = useCallback(
@@ -128,7 +392,8 @@ export function useChat(): UseChatResult {
           createdAt: now,
           updatedAt: now,
         });
-        persist([created, ...chats]);
+        updateChats((prev) => [created, ...prev]);
+        syncChat(created);
         setActiveChatId(created.id);
         chatId = created.id;
         historyForApi = [];
@@ -136,32 +401,30 @@ export function useChat(): UseChatResult {
         return;
       }
 
-      const current = chats.find((c) => c.id === chatId);
-      const priorMessages = current?.messages ?? [];
+      const current = chatsRef.current.find((c) => c.id === chatId);
+      if (!current) return;
+      const priorMessages = current.messages;
       const userMessage: Message = { id: createId(), role: "user", text, createdAt: Date.now() };
       const isFirstUserMessage =
         priorMessages.filter((m) => m.role === "user").length === 0;
 
-      setChats((prev) => {
-        const target = prev.find((c) => c.id === chatId);
-        if (!target) return prev;
-        const updated: StoredChat = touchChat({
-          ...target,
-          title: isFirstUserMessage ? generateChatTitle(text) : target.title,
-          messages: [...target.messages, userMessage],
-        });
-        return saveChats(prev.map((c) => (c.id === chatId ? updated : c)));
+      const updated: StoredChat = touchChat({
+        ...current,
+        title: isFirstUserMessage ? generateChatTitle(text) : current.title,
+        messages: [...priorMessages, userMessage],
       });
+      updateChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
+      syncChat(updated);
 
       historyForApi = priorMessages;
       await runGeneration(chatId, text, historyForApi, responseLength);
     },
-    [activeChatId, chats, isGenerating, persist, responseLength, runGeneration],
+    [activeChatId, isGenerating, responseLength, runGeneration, syncChat, updateChats],
   );
 
   const retry = useCallback(async () => {
     if (isGenerating || !lastFailedPrompt || !activeChatId) return;
-    const current = chats.find((c) => c.id === activeChatId);
+    const current = chatsRef.current.find((c) => c.id === activeChatId);
     const messages = current?.messages ?? [];
     // The failed user prompt is already the trailing message — exclude it
     // from history so it isn't sent twice.
@@ -172,30 +435,103 @@ export function useChat(): UseChatResult {
         ? messages.slice(0, -1)
         : messages;
     await runGeneration(activeChatId, lastFailedPrompt, history, lastLengthRef.current);
-  }, [activeChatId, chats, isGenerating, lastFailedPrompt, runGeneration]);
+  }, [activeChatId, isGenerating, lastFailedPrompt, runGeneration]);
 
   const regenerate = useCallback(async () => {
     if (isGenerating || !activeChatId) return;
-    const current = chats.find((c) => c.id === activeChatId);
-    const messages = current?.messages ?? [];
-    // Re-answer the last user message: drop any trailing model reply (and a
-    // possible newer failed attempt is handled by retry instead).
+    const current = chatsRef.current.find((c) => c.id === activeChatId);
+    if (!current) return;
+    const messages = current.messages;
+    // Re-answer the last user message: drop any trailing model reply.
     let idx = messages.length - 1;
     while (idx >= 0 && messages[idx].role !== "user") idx--;
     if (idx < 0) return;
     const prompt = messages[idx].text;
     const history = messages.slice(0, idx);
-    setChats((prev) => {
-      const target = prev.find((c) => c.id === activeChatId);
-      if (!target) return prev;
-      const trimmed: StoredChat = touchChat({
-        ...target,
-        messages: [...messages.slice(0, idx + 1)],
-      });
-      return saveChats(prev.map((c) => (c.id === activeChatId ? trimmed : c)));
+    const trimmed: StoredChat = touchChat({
+      ...current,
+      messages: messages.slice(0, idx + 1),
     });
+    updateChats((prev) => prev.map((c) => (c.id === activeChatId ? trimmed : c)));
+    syncChat(trimmed);
     await runGeneration(activeChatId, prompt, history, lastLengthRef.current);
-  }, [activeChatId, chats, isGenerating, runGeneration]);
+  }, [activeChatId, isGenerating, runGeneration, syncChat, updateChats]);
+
+  /** Edit a previous user question and regenerate from that point. */
+  const editUserMessage = useCallback(
+    (messageId: string, rawText: string) => {
+      const text = rawText.trim();
+      if (!text || isGenerating || !activeChatId) return;
+      const current = chatsRef.current.find((c) => c.id === activeChatId);
+      if (!current) return;
+      const idx = current.messages.findIndex(
+        (m) => m.id === messageId && m.role === "user",
+      );
+      if (idx < 0) return;
+
+      const history = current.messages.slice(0, idx);
+      const editedMessage: Message = {
+        id: messageId,
+        role: "user",
+        text,
+        createdAt: Date.now(),
+      };
+      const updated: StoredChat = touchChat({
+        ...current,
+        messages: [...history, editedMessage],
+      });
+      updateChats((prev) => prev.map((c) => (c.id === activeChatId ? updated : c)));
+      syncChat(updated);
+      lastLengthRef.current = responseLength;
+      void runGeneration(activeChatId, text, history, responseLength);
+    },
+    [activeChatId, isGenerating, responseLength, runGeneration, syncChat, updateChats],
+  );
+
+  /** Ask the same previous question again, discarding later replies. */
+  const askAgain = useCallback(
+    (messageId: string) => {
+      if (isGenerating || !activeChatId) return;
+      const current = chatsRef.current.find((c) => c.id === activeChatId);
+      if (!current) return;
+      const idx = current.messages.findIndex(
+        (m) => m.id === messageId && m.role === "user",
+      );
+      if (idx < 0) return;
+
+      const question = current.messages[idx].text;
+      const history = current.messages.slice(0, idx);
+      const reasked: Message = {
+        id: createId(),
+        role: "user",
+        text: question,
+        createdAt: Date.now(),
+      };
+      const updated: StoredChat = touchChat({
+        ...current,
+        messages: [...history, reasked],
+      });
+      updateChats((prev) => prev.map((c) => (c.id === activeChatId ? updated : c)));
+      syncChat(updated);
+      lastLengthRef.current = responseLength;
+      void runGeneration(activeChatId, question, history, responseLength);
+    },
+    [activeChatId, isGenerating, responseLength, runGeneration, syncChat, updateChats],
+  );
+
+  /** Rename a chat title and persist it locally + to MongoDB. */
+  const renameChat = useCallback(
+    (id: string, rawTitle: string) => {
+      const title = rawTitle.replace(/\s+/g, " ").trim().slice(0, 80);
+      if (!title) return;
+      const current = chatsRef.current.find((c) => c.id === id);
+      if (!current || current.title === title) return;
+      const updated: StoredChat = touchChat({ ...current, title });
+      updateChats((prev) => prev.map((c) => (c.id === id ? updated : c)));
+      syncChat(updated);
+    },
+    [syncChat, updateChats],
+  );
 
   const stopGeneration = useCallback(() => {
     abortRef.current?.abort();
@@ -222,13 +558,26 @@ export function useChat(): UseChatResult {
   const deleteChat = useCallback(
     (id: string) => {
       if (isGenerating && id === activeChatId) stopGeneration();
-      setChats((prev) => saveChats(prev.filter((c) => c.id !== id)));
+      updateChats((prev) => prev.filter((c) => c.id !== id));
+      trackSync(deleteChatRemote(session.id, id));
       setActiveChatId((prev) => (prev === id ? null : prev));
       setError(null);
       setLastFailedPrompt(null);
     },
-    [activeChatId, isGenerating, stopGeneration],
+    [activeChatId, isGenerating, session.id, stopGeneration, trackSync, updateChats],
   );
+
+  const clearAllChats = useCallback(() => {
+    stopGeneration();
+    clearStoredChats();
+    chatsRef.current = [];
+    setChats([]);
+    setActiveChatId(null);
+    setError(null);
+    setLastFailedPrompt(null);
+    setIsGenerating(false);
+    trackSync(clearChatsRemote(session.id));
+  }, [session.id, stopGeneration, trackSync]);
 
   const clearError = useCallback(() => setError(null), []);
 
@@ -241,13 +590,19 @@ export function useChat(): UseChatResult {
     lastFailedPrompt,
     responseLength,
     setResponseLength,
+    session,
+    syncStatus,
     sendMessage,
     retry,
     regenerate,
+    editUserMessage,
+    askAgain,
+    renameChat,
     stopGeneration,
     newChat,
     selectChat,
     deleteChat,
+    clearAllChats,
     clearError,
   };
 }

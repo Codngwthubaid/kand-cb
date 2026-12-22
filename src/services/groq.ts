@@ -53,6 +53,16 @@ interface ChatCompletionsResponse {
   error?: { message?: string; type?: string; code?: string };
 }
 
+interface StreamChoice {
+  delta?: { content?: unknown };
+  finish_reason?: string;
+}
+
+interface StreamChunk {
+  choices?: StreamChoice[];
+  error?: { message?: string; type?: string; code?: string };
+}
+
 function toFriendlyError(kind: ApiErrorKind, title: string, message: string, retryable = true): FriendlyError {
   return { kind, title, message, retryable };
 }
@@ -150,22 +160,74 @@ function mapHttpStatus(status: number, bodyText: string): FriendlyError {
   );
 }
 
-/** Extract plain text from a chat-completion message content field. */
-function extractContent(content: unknown): string {
-  if (typeof content === "string") return content.trim();
+/**
+ * Extract plain text from a chat-completion message content field.
+ * Streaming deltas MUST NOT be trimmed — chunks often are single spaces or
+ * leading-space tokens, and trimming them would glue words together.
+ */
+function extractContent(content: unknown, trim = true): string {
+  if (typeof content === "string") return trim ? content.trim() : content;
   if (Array.isArray(content)) {
-    return (content as ChatMessagePart[])
+    const joined = (content as ChatMessagePart[])
       .filter((p) => typeof p === "object" && p !== null && typeof p.text === "string")
       .map((p) => (p as { text: string }).text)
-      .join("")
-      .trim();
+      .join("");
+    return trim ? joined.trim() : joined;
   }
   return "";
 }
 
+/** Guard against blocked or empty responses. */
+function ensureNonEmptyResponse(text: string, finishReason: string): string {
+  if (text.trim()) return text;
+  if (finishReason === "content_filter") {
+    throw new GroqRequestError(
+      toFriendlyError(
+        "bad-request",
+        "Response blocked",
+        "The response was blocked. Please rephrase your message and try again.",
+      ),
+    );
+  }
+  throw new GroqRequestError(
+    toFriendlyError(
+      "empty",
+      "Empty response",
+      "Something went wrong while generating the response. The AI returned an empty response. Please try again.",
+    ),
+  );
+}
+
+function mapTransportError(
+  error: unknown,
+  timedOut: boolean,
+  externallyAborted: boolean,
+): FriendlyError {
+  if (error instanceof DOMException && error.name === "AbortError") {
+    if (timedOut && !externallyAborted) {
+      return toFriendlyError(
+        "timeout",
+        "Request timed out",
+        "The request took too long. Please check your connection and try again.",
+      );
+    }
+    return toFriendlyError("aborted", "Request cancelled", "Generation was stopped.", false);
+  }
+  if (timedOut && !externallyAborted) {
+    return toFriendlyError(
+      "timeout",
+      "Request timed out",
+      "The request took too long. Please check your connection and try again.",
+    );
+  }
+  return toFriendlyErrorFromUnknown(error);
+}
+
 /**
- * Send a message to Groq with the given conversation history.
+ * Stream a chat completion from Groq with the given conversation history.
  * `history` should contain all prior messages (user + model) in order.
+ * Text deltas are delivered through `options.onDelta`; the resolved string
+ * is the full accumulated reply.
  */
 export async function sendGroqMessage(
   currentText: string,
@@ -205,98 +267,148 @@ export async function sendGroqMessage(
   externalSignal?.addEventListener("abort", onExternalAbort);
   timeoutController.signal.addEventListener("abort", onTimeoutAbort);
 
-  let response: Response;
   try {
-    response = await fetch(GROQ_CHAT_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        messages,
-        temperature: 0.7,
-      }),
-      signal: combined.signal,
-    });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "AbortError") {
-      if (timeoutController.signal.aborted && !externalSignal?.aborted) {
+    let response: Response;
+    try {
+      response = await fetch(GROQ_CHAT_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: GROQ_MODEL,
+          messages,
+          temperature: 0.7,
+          stream: true,
+        }),
+        signal: combined.signal,
+      });
+    } catch (error) {
+      throw new GroqRequestError(
+        mapTransportError(
+          error,
+          timeoutController.signal.aborted,
+          Boolean(externalSignal?.aborted),
+        ),
+      );
+    }
+
+    if (!response.ok) {
+      let bodyText = "";
+      try {
+        bodyText = await response.text();
+      } catch {
+        bodyText = "";
+      }
+      throw new GroqRequestError(mapHttpStatus(response.status, bodyText));
+    }
+
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+
+    // Fallback for proxies that ignore `stream: true` and return plain JSON.
+    if (!response.body || contentType.includes("application/json")) {
+      let data: ChatCompletionsResponse;
+      try {
+        data = (await response.json()) as ChatCompletionsResponse;
+      } catch {
         throw new GroqRequestError(
           toFriendlyError(
-            "timeout",
-            "Request timed out",
-            "The request took too long. Please check your connection and try again.",
+            "bad-request",
+            "Bad response",
+            "Something went wrong while generating the response. The API returned an unreadable response. Please try again.",
           ),
         );
       }
-      throw new GroqRequestError(
-        toFriendlyError("aborted", "Request cancelled", "Generation was stopped.", false),
-      );
+      if (data.error?.message) {
+        throw new GroqRequestError(
+          toFriendlyError(
+            "bad-request",
+            "Request failed",
+            "Something went wrong while generating the response. Please try again.",
+          ),
+        );
+      }
+      const text = extractContent(data.choices?.[0]?.message?.content);
+      const validated = ensureNonEmptyResponse(text, data.choices?.[0]?.finish_reason ?? "");
+      options.onDelta?.(validated);
+      return validated;
     }
-    throw new GroqRequestError(toFriendlyErrorFromUnknown(error));
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let fullText = "";
+    let finishReason = "";
+
+    const handleDataLine = (rawData: string): void => {
+      const dataStr = rawData.trim();
+      if (!dataStr || dataStr === "[DONE]") return;
+      let chunk: StreamChunk;
+      try {
+        chunk = JSON.parse(dataStr) as StreamChunk;
+      } catch {
+        return;
+      }
+      if (chunk.error?.message) {
+        throw new GroqRequestError(
+          toFriendlyError(
+            "bad-request",
+            "Request failed",
+            "Something went wrong while generating the response. Please try again.",
+          ),
+        );
+      }
+      const choice = chunk.choices?.[0];
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
+      const delta = extractContent(choice?.delta?.content, false);
+      if (delta) {
+        fullText += delta;
+        options.onDelta?.(delta);
+      }
+    };
+
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let newlineIndex = buffer.indexOf("\n");
+        while (newlineIndex !== -1) {
+          const line = buffer.slice(0, newlineIndex).replace(/\r$/, "").trim();
+          buffer = buffer.slice(newlineIndex + 1);
+          if (line.startsWith("data:")) handleDataLine(line.slice(5));
+          newlineIndex = buffer.indexOf("\n");
+        }
+      }
+
+      buffer += decoder.decode();
+      for (const rawLine of buffer.split("\n")) {
+        const line = rawLine.replace(/\r$/, "").trim();
+        if (line.startsWith("data:")) handleDataLine(line.slice(5));
+      }
+    } catch (error) {
+      if (error instanceof GroqRequestError) throw error;
+      throw new GroqRequestError(
+        mapTransportError(
+          error,
+          timeoutController.signal.aborted,
+          Boolean(externalSignal?.aborted),
+        ),
+      );
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+
+    return ensureNonEmptyResponse(fullText, finishReason);
   } finally {
     window.clearTimeout(timeoutId);
     externalSignal?.removeEventListener("abort", onExternalAbort);
     timeoutController.signal.removeEventListener("abort", onTimeoutAbort);
   }
-
-  if (!response.ok) {
-    let bodyText = "";
-    try {
-      bodyText = await response.text();
-    } catch {
-      bodyText = "";
-    }
-    throw new GroqRequestError(mapHttpStatus(response.status, bodyText));
-  }
-
-  let data: ChatCompletionsResponse;
-  try {
-    data = (await response.json()) as ChatCompletionsResponse;
-  } catch {
-    throw new GroqRequestError(
-      toFriendlyError(
-        "bad-request",
-        "Bad response",
-        "Something went wrong while generating the response. The API returned an unreadable response. Please try again.",
-      ),
-    );
-  }
-
-  if (data.error?.message) {
-    throw new GroqRequestError(
-      toFriendlyError(
-        "bad-request",
-        "Request failed",
-        "Something went wrong while generating the response. Please try again.",
-      ),
-    );
-  }
-
-  const text = extractContent(data.choices?.[0]?.message?.content);
-
-  // Guard against blocked/empty finishes.
-  if (!text) {
-    const reason = data.choices?.[0]?.finish_reason ?? "";
-    if (reason === "content_filter") {
-      throw new GroqRequestError(
-        toFriendlyError(
-          "bad-request",
-          "Response blocked",
-          "The response was blocked. Please rephrase your message and try again.",
-        ),
-      );
-    }
-    throw new GroqRequestError(
-      toFriendlyError(
-        "empty",
-        "Empty response",
-        "Something went wrong while generating the response. The AI returned an empty response. Please try again.",
-      ),
-    );
-  }
-
-  return text;
 }
