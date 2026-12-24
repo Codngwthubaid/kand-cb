@@ -1,11 +1,11 @@
 # Kand - CB — Document-style AI Chat Workspace
 
-A clean, Google Docs-inspired AI chat and image workspace built with **React + TypeScript + Vite**, the **Groq API** (OpenAI-compatible Chat Completions), a **Cloudflare Worker** image generator, and a small **Express + MongoDB** API that stores every chat, reply, and generated image for each browser session.
+A clean, Google Docs-inspired AI chat and image workspace built with **React + TypeScript + Vite**, the **Groq API** (OpenAI-compatible Chat Completions), a **Cloudflare Workers AI** image generator, **Cloudinary** image storage, and a small **Express + MongoDB** API that stores every chat, reply, and generated-image reference for each browser session.
 
 ## Features
 
 - Chat with AI or switch the composer to **Image** mode to create a 1024×1024 AI image with FLUX.1 [schnell]
-- Generated images are stored in MongoDB and reload with their chat; includes copy-prompt, download, edit-prompt, and regenerate actions
+- Generated images are uploaded to **Cloudinary**; MongoDB stores the Cloudinary public ID, secure URL, and metadata, and images reload with their chat; includes copy-prompt, download, edit-prompt, and regenerate actions
 - Groq responses via the OpenAI-compatible Chat Completions API (`https://api.groq.com/openai/v1/chat/completions`)
 - Markdown responses: headings, lists, tables, bold/italic, links, inline code + code blocks with copy button + language label
 - Animated AI skeleton while generating; duplicate submits blocked
@@ -29,6 +29,7 @@ A clean, Google Docs-inspired AI chat and image workspace built with **React + T
 - `react-markdown` + `remark-gfm` for Markdown
 - `lucide-react` for icons
 - Express 4 + official `mongodb` driver + `dotenv` (API server)
+- Cloudinary signed image uploads + delivery URLs (server-side credentials)
 - Browser `localStorage` as an offline-friendly cache
 - Plain modern CSS (CSS variables for light/dark theming, no framework)
 
@@ -107,6 +108,11 @@ PORT=8787
 # Image generation (server only)
 IMAGE_API_URL=https://kand-cb.codngwthubaid.workers.dev/
 IMAGE_API_KEY=your_cloudflare_worker_api_key_here
+
+# Cloudinary image storage (server only)
+CLOUDINARY_CLOUD_NAME=your_cloud_name
+CLOUDINARY_API_KEY=your_cloudinary_api_key
+CLOUDINARY_API_SECRET=your_cloudinary_api_secret
 ```
 
 `.env` is git-ignored (never commit it).
@@ -149,6 +155,9 @@ Vercel can host the Vite frontend, but **it does not run `server/index.js`**. Th
   - `MONGODB_DB_NAME` — usually `kand_cb`
   - `IMAGE_API_URL` — `https://kand-cb.codngwthubaid.workers.dev/`
   - `IMAGE_API_KEY` — the Cloudflare Worker's `API_KEY` secret (sent only from the backend)
+  - `CLOUDINARY_CLOUD_NAME` — Cloudinary cloud name
+  - `CLOUDINARY_API_KEY` — Cloudinary API key
+  - `CLOUDINARY_API_SECRET` — Cloudinary API secret (used for signed uploads/deletes)
   - `PORT` — only if the host requires it; otherwise the platform-provided value is used
 - In MongoDB Atlas, allow the host's egress IPs (or `0.0.0.0/0` for testing).
 - Confirm `https://YOUR-API-HOST/api/health` returns `{"ok":true,"db":"connected"}`.
@@ -163,7 +172,7 @@ VITE_API_BASE_URL=https://YOUR-API-HOST
 ```
 
 - Use the API origin **without a trailing slash** and without `/api`.
-- `MONGODB_URI` and `IMAGE_API_KEY` must **not** be added to Vercel — only the backend talks to MongoDB and the image worker.
+- `MONGODB_URI`, `IMAGE_API_KEY`, and all `CLOUDINARY_*` variables must **not** be added to Vercel — only the backend talks to MongoDB, the image worker, and Cloudinary.
 - Vite embeds `VITE_*` values at build time, so **redeploy after changing them**.
 - If the frontend and API share a host, leave `VITE_API_BASE_URL` empty.
 
@@ -188,10 +197,12 @@ This means the browser could not reach `/api/sessions` or `/api/chats`.
 
 - Switch the composer from **Chat** to **Image**, type a prompt, and press **Create**.
 - The browser calls the Express backend (`POST /api/images/generate`), which calls the Cloudflare Worker with `Authorization: Bearer IMAGE_API_KEY` and `{ "prompt": "..." }`.
-- The JPEG bytes returned by the worker are stored in the MongoDB `images` collection as BSON `Binary`, keyed by `sessionId`, `chatId`, and `messageId`.
-- The chat message stores only image metadata (`id`, `prompt`, `mimeType`) and the browser loads the image through `GET /api/images/:imageId?sessionId=...`.
-- Deleting a chat or clearing all chats also deletes its stored images.
-- The worker key never reaches the browser, so the feature works on a separate-origin frontend (Vercel + Render) without exposing `IMAGE_API_KEY`.
+- The returned image bytes are uploaded to Cloudinary using a signed upload (`CLOUDINARY_*` credentials stay on the server) into the `kand-cb/generated` folder.
+- MongoDB's `images` collection stores the Cloudinary `publicId`, `secureUrl`, `assetId`, dimensions, format, byte size, and the session/chat/message ids.
+- The chat message stores image metadata (`id`, `prompt`, `mimeType`). The browser loads the image through `GET /api/images/:imageId?sessionId=...`, which verifies the session and redirects to the Cloudinary secure URL.
+- Deleting a chat or clearing all chats removes its image records from MongoDB and best-effort deletes the associated Cloudinary assets.
+- The worker key and Cloudinary API secret never reach the browser, so the feature works on a separate-origin frontend (Vercel + Render) without exposing either secret.
+- If Cloudinary credentials are missing, image mode returns a clear configuration error while text chat continues to work normally.
 
 ## MongoDB persistence (session-scoped)
 
@@ -201,7 +212,7 @@ This means the browser could not reach `/api/sessions` or `/api/chats`.
   - `sessions` — `{ sessionId, createdAt, updatedAt, lastSeenAt, expiresAt, userAgent }`
   - `chats` — `{ sessionId, chatId, title, createdAt, updatedAt, expiresAt, syncedAt }`
   - `messages` — `{ sessionId, chatId, messageId, role, text, image?, imagePrompt?, createdAt, position, syncedAt }`
-  - `images` — `{ imageId, sessionId, chatId, messageId, prompt, mimeType, data, createdAt, expiresAt }` (JPEG bytes stored as BSON `Binary`)
+  - `images` — `{ imageId, sessionId, chatId, messageId, prompt, mimeType, storage, cloudinary: { publicId, secureUrl, assetId, width, height, format, bytes, folder, version, createdAt }, createdAt, expiresAt }` (legacy `data` Binary documents remain readable)
 - API routes:
   - `POST /api/sessions` — register/refresh the session
   - `GET /api/chats?sessionId=...` — all chats + messages for a session
@@ -209,8 +220,8 @@ This means the browser could not reach `/api/sessions` or `/api/chats`.
   - `POST /api/chats/:chatId/messages` — append/update a single message
   - `DELETE /api/chats/:chatId?sessionId=...` — delete one chat + its messages and images
   - `DELETE /api/chats?sessionId=...` — delete all chats for a session (including images)
-  - `POST /api/images/generate` — call the image worker, store the image in MongoDB, return image metadata
-  - `GET /api/images/:imageId?sessionId=...` — serve a stored image to its owning session
+  - `POST /api/images/generate` — call the image worker, upload to Cloudinary, store the Cloudinary reference in MongoDB, return image metadata
+  - `GET /api/images/:imageId?sessionId=...` — verify the session and redirect to the stored Cloudinary image
   - `GET /api/health` — health check
 - After 24 hours the browser rotates to a fresh session id. Previous chats stay in MongoDB under their original session id.
 - `localStorage` remains as an offline cache; if the API is unreachable the UI shows "Offline · saved locally" and resyncs on the next message.
@@ -220,7 +231,7 @@ This means the browser could not reach `/api/sessions` or `/api/chats`.
 
 > `VITE_GROQ_API_KEY` is **bundled into the client JavaScript** and is visible to anyone who opens your site. A Vite `VITE_*` variable is configuration, **not** a secret. Set tight spend/rate limits and rotate the key if it leaks.
 >
-> `MONGODB_URI` and `IMAGE_API_KEY` are server-only and never sent to the browser. Keep `.env` out of version control and rotate database credentials or the worker key if they are shared publicly.
+> `MONGODB_URI`, `IMAGE_API_KEY`, and `CLOUDINARY_API_SECRET` are server-only and never sent to the browser. Keep `.env` out of version control and rotate database credentials, the worker key, or the Cloudinary API secret if they are shared publicly.
 
 ## Code quality
 

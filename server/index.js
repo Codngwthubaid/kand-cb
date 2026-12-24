@@ -9,13 +9,17 @@
  *   sessions  { sessionId, createdAt, updatedAt, expiresAt, lastSeenAt, userAgent }
  *   chats     { sessionId, chatId, title, createdAt, updatedAt, expiresAt, syncedAt }
  *   messages  { sessionId, chatId, messageId, role, text, image?, imagePrompt?, createdAt, position, syncedAt }
- *   images    { imageId, sessionId, chatId, messageId, prompt, mimeType, data, createdAt, expiresAt }
+ *   images    { imageId, sessionId, chatId, messageId, prompt, mimeType, cloudinary, createdAt, expiresAt }
+ *
+ * Generated images are uploaded to Cloudinary; MongoDB stores the Cloudinary
+ * public id + secure URL and metadata. `data` remains supported only as a
+ * fallback for legacy image documents saved before Cloudinary was added.
  */
 
 import "dotenv/config";
 import express from "express";
-import { Binary, MongoClient } from "mongodb";
-import { randomUUID } from "node:crypto";
+import { MongoClient } from "mongodb";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
@@ -30,12 +34,18 @@ const IMAGE_API_URL = (
   process.env.IMAGE_API_URL || "https://kand-cb.codngwthubaid.workers.dev/"
 ).trim();
 const IMAGE_API_KEY = (process.env.IMAGE_API_KEY || "").trim();
+const CLOUDINARY_CLOUD_NAME = (process.env.CLOUDINARY_CLOUD_NAME || "").trim();
+const CLOUDINARY_API_KEY = (process.env.CLOUDINARY_API_KEY || "").trim();
+const CLOUDINARY_API_SECRET = (process.env.CLOUDINARY_API_SECRET || "").trim();
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const CHAT_TTL_MS = 24 * 60 * 60 * 1000;
 const IMAGE_GENERATION_TIMEOUT_MS = 120_000;
+const CLOUDINARY_UPLOAD_TIMEOUT_MS = 60_000;
+const CLOUDINARY_DESTROY_TIMEOUT_MS = 15_000;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_IMAGE_PROMPT_LENGTH = 2048;
+const CLOUDINARY_FOLDER = "kand-cb/generated";
 
 if (!MONGODB_URI) {
   console.error("[server] MONGODB_URI is missing. Add it to .env (see .env.example).");
@@ -206,6 +216,160 @@ async function touchSession(sessionId, requestedExpiresAt, req) {
     },
     { upsert: true },
   );
+}
+
+function isCloudinaryConfigured() {
+  return Boolean(CLOUDINARY_CLOUD_NAME && CLOUDINARY_API_KEY && CLOUDINARY_API_SECRET);
+}
+
+function cloudinarySignature(params) {
+  const payload = Object.keys(params)
+    .sort()
+    .map((key) => `${key}=${params[key]}`)
+    .join("&");
+  return createHash("sha1").update(`${payload}${CLOUDINARY_API_SECRET}`).digest("hex");
+}
+
+function isCloudinaryUrl(value) {
+  if (typeof value !== "string" || !value) return false;
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      (url.hostname === "res.cloudinary.com" || url.hostname.endsWith(".cloudinary.com"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function extensionForMimeType(mimeType) {
+  if (mimeType === "image/png") return "png";
+  if (mimeType === "image/webp") return "webp";
+  if (mimeType === "image/gif") return "gif";
+  return "jpg";
+}
+
+/** Upload generated image bytes to Cloudinary with a signed request. */
+async function uploadImageToCloudinary(bytes, mimeType, imageId) {
+  const timestamp = Math.floor(Date.now() / 1000);
+  const publicId = `image-${imageId}`;
+  const params = {
+    folder: CLOUDINARY_FOLDER,
+    public_id: publicId,
+    timestamp,
+  };
+  const signature = cloudinarySignature(params);
+
+  const form = new FormData();
+  form.append(
+    "file",
+    new Blob([bytes], { type: mimeType }),
+    `${publicId}.${extensionForMimeType(mimeType)}`,
+  );
+  form.append("api_key", CLOUDINARY_API_KEY);
+  form.append("timestamp", String(timestamp));
+  form.append("folder", CLOUDINARY_FOLDER);
+  form.append("public_id", publicId);
+  form.append("signature", signature);
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CLOUDINARY_UPLOAD_TIMEOUT_MS);
+  let response;
+  try {
+    response = await fetch(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(CLOUDINARY_CLOUD_NAME)}/image/upload`,
+      {
+        method: "POST",
+        body: form,
+        signal: controller.signal,
+      },
+    );
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    // Non-JSON response — handled by the status check below.
+  }
+
+  if (!response.ok || !data || !data.secure_url || !data.public_id) {
+    throw new Error(
+      data?.error?.message || `Cloudinary upload failed with status ${response.status}`,
+    );
+  }
+  if (!isCloudinaryUrl(data.secure_url)) {
+    throw new Error("Cloudinary returned an unexpected image URL");
+  }
+
+  return {
+    publicId: data.public_id,
+    secureUrl: data.secure_url,
+    assetId: typeof data.asset_id === "string" ? data.asset_id : "",
+    width: typeof data.width === "number" ? data.width : null,
+    height: typeof data.height === "number" ? data.height : null,
+    format: typeof data.format === "string" ? data.format : "",
+    bytes: typeof data.bytes === "number" ? data.bytes : bytes.length,
+    folder: typeof data.folder === "string" ? data.folder : CLOUDINARY_FOLDER,
+    version: typeof data.version === "number" ? data.version : null,
+    createdAt: typeof data.created_at === "string" ? data.created_at : null,
+  };
+}
+
+/** Best-effort removal of a Cloudinary asset when its chat is deleted. */
+async function destroyCloudinaryImage(publicId) {
+  if (!publicId || !isCloudinaryConfigured()) return false;
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = cloudinarySignature({ public_id: publicId, timestamp });
+  const body = new URLSearchParams({
+    public_id: publicId,
+    timestamp: String(timestamp),
+    api_key: CLOUDINARY_API_KEY,
+    signature,
+  });
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CLOUDINARY_DESTROY_TIMEOUT_MS);
+  try {
+    const response = await fetch(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(CLOUDINARY_CLOUD_NAME)}/image/destroy`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body,
+        signal: controller.signal,
+      },
+    );
+    let data = null;
+    try {
+      data = await response.json();
+    } catch {
+      // handled below
+    }
+    if (!response.ok || !data || (data.result !== "ok" && data.result !== "not found")) {
+      console.warn(
+        `[server] Cloudinary destroy failed for ${publicId}: ${data?.error?.message || response.status}`,
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn(`[server] Cloudinary destroy failed for ${publicId}: ${err?.message || err}`);
+    return false;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function destroyCloudinaryImages(imageDocs) {
+  const publicIds = imageDocs
+    .map((doc) => doc?.cloudinary?.publicId || doc?.cloudinaryPublicId)
+    .filter((value) => typeof value === "string" && value);
+  if (publicIds.length === 0) return;
+  await Promise.allSettled(publicIds.map((publicId) => destroyCloudinaryImage(publicId)));
 }
 
 async function upsertChatDocument(sessionId, chatId, body, req) {
@@ -450,11 +614,18 @@ app.delete("/api/chats/:chatId", requireDb, async (req, res, next) => {
       res.status(400).json({ error: "chatId and sessionId are required" });
       return;
     }
+    const imageDocs = await images
+      .find(
+        { sessionId, chatId },
+        { projection: { "cloudinary.publicId": 1, cloudinaryPublicId: 1 } },
+      )
+      .toArray();
     await Promise.all([
       chats.deleteOne({ sessionId, chatId }),
       messages.deleteMany({ sessionId, chatId }),
       images.deleteMany({ sessionId, chatId }),
     ]);
+    await destroyCloudinaryImages(imageDocs);
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -469,11 +640,18 @@ app.delete("/api/chats", requireDb, async (req, res, next) => {
       res.status(400).json({ error: "sessionId is required" });
       return;
     }
+    const imageDocs = await images
+      .find(
+        { sessionId },
+        { projection: { "cloudinary.publicId": 1, cloudinaryPublicId: 1 } },
+      )
+      .toArray();
     await Promise.all([
       chats.deleteMany({ sessionId }),
       messages.deleteMany({ sessionId }),
       images.deleteMany({ sessionId }),
     ]);
+    await destroyCloudinaryImages(imageDocs);
     res.json({ ok: true });
   } catch (err) {
     next(err);
@@ -481,9 +659,9 @@ app.delete("/api/chats", requireDb, async (req, res, next) => {
 });
 
 /**
- * Generate an image through the Cloudflare Worker, then store the JPEG bytes
- * in MongoDB so it can be reloaded with the chat. The worker API key stays on
- * the server and is never sent to the browser.
+ * Generate an image through the Cloudflare Worker, upload it to Cloudinary,
+ * then store the Cloudinary reference + metadata in MongoDB. Both the worker
+ * key and Cloudinary API secret stay on the server and never reach the browser.
  */
 app.post("/api/images/generate", requireDb, async (req, res, next) => {
   try {
@@ -506,6 +684,13 @@ app.post("/api/images/generate", requireDb, async (req, res, next) => {
       res
         .status(503)
         .json({ error: "Image generation is not configured on the server (missing IMAGE_API_KEY)" });
+      return;
+    }
+    if (!isCloudinaryConfigured()) {
+      res.status(503).json({
+        error:
+          "Image storage is not configured on the server (missing CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY or CLOUDINARY_API_SECRET)",
+      });
       return;
     }
 
@@ -570,18 +755,39 @@ app.post("/api/images/generate", requireDb, async (req, res, next) => {
 
     const imageId = randomUUID();
     const now = Date.now();
-    await images.insertOne({
-      imageId,
-      sessionId,
-      chatId,
-      messageId,
-      prompt: rawPrompt,
-      mimeType,
-      data: new Binary(bytes),
-      createdAt: now,
-      expiresAt: now + CHAT_TTL_MS,
-      syncedAt: now,
-    });
+
+    let cloudinary;
+    try {
+      cloudinary = await uploadImageToCloudinary(bytes, mimeType, imageId);
+    } catch (err) {
+      console.error(`[server] Cloudinary upload failed: ${err?.message || err}`);
+      if (err?.name === "AbortError") {
+        res.status(504).json({ error: "Cloudinary upload timed out" });
+        return;
+      }
+      res.status(502).json({ error: "Could not upload generated image to Cloudinary" });
+      return;
+    }
+
+    try {
+      await images.insertOne({
+        imageId,
+        sessionId,
+        chatId,
+        messageId,
+        prompt: rawPrompt,
+        mimeType,
+        storage: "cloudinary",
+        cloudinary,
+        createdAt: now,
+        expiresAt: now + CHAT_TTL_MS,
+        syncedAt: now,
+      });
+    } catch (err) {
+      // Avoid leaving an orphaned Cloudinary asset if MongoDB rejects the record.
+      await destroyCloudinaryImage(cloudinary.publicId);
+      throw err;
+    }
     await touchSession(sessionId, req.body?.sessionExpiresAt, req);
 
     res.status(201).json({
@@ -597,7 +803,7 @@ app.post("/api/images/generate", requireDb, async (req, res, next) => {
   }
 });
 
-/** Serve a stored generated image to its owning session. */
+/** Redirect a session's image request to its Cloudinary asset. */
 app.get("/api/images/:imageId", requireDb, async (req, res, next) => {
   try {
     const imageId = cleanId(req.params.imageId);
@@ -613,12 +819,25 @@ app.get("/api/images/:imageId", requireDb, async (req, res, next) => {
       return;
     }
 
-    const bytes = Buffer.isBuffer(doc.data?.buffer)
-      ? doc.data.buffer
-      : Buffer.from(doc.data?.buffer ?? []);
-    res.setHeader("Content-Type", doc.mimeType || "image/jpeg");
-    res.setHeader("Cache-Control", "private, max-age=86400, immutable");
-    res.send(bytes);
+    const cloudinaryUrl = doc.cloudinary?.secureUrl || doc.secureUrl;
+    if (isCloudinaryUrl(cloudinaryUrl)) {
+      res.setHeader("Cache-Control", "private, max-age=86400, immutable");
+      res.redirect(302, cloudinaryUrl);
+      return;
+    }
+
+    // Legacy fallback for image records saved before Cloudinary storage.
+    if (doc.data) {
+      const bytes = Buffer.isBuffer(doc.data.buffer)
+        ? doc.data.buffer
+        : Buffer.from(doc.data.buffer ?? []);
+      res.setHeader("Content-Type", doc.mimeType || "image/jpeg");
+      res.setHeader("Cache-Control", "private, max-age=86400, immutable");
+      res.send(bytes);
+      return;
+    }
+
+    res.status(404).json({ error: "Image not found" });
   } catch (err) {
     next(err);
   }
