@@ -3,7 +3,9 @@ import {
   clearChatsRemote,
   deleteChatRemote,
   fetchSessionChats,
+  generateImageRemote,
   registerSession,
+  toFriendlyImageError,
   upsertChatRemote,
 } from "../services/api";
 import { sendGroqMessage, toFriendlyErrorFromUnknown } from "../services/groq";
@@ -11,6 +13,7 @@ import type {
   Chat,
   ChatSyncStatus,
   FriendlyError,
+  GenerationMode,
   Message,
   ResponseLength,
   SessionInfo,
@@ -32,6 +35,7 @@ interface UseChatResult {
   activeChat: StoredChat | null;
   activeChatId: string | null;
   isGenerating: boolean;
+  generationMode: GenerationMode | null;
   error: FriendlyError | null;
   lastFailedPrompt: string | null;
   responseLength: ResponseLength;
@@ -39,6 +43,7 @@ interface UseChatResult {
   session: SessionInfo;
   syncStatus: ChatSyncStatus;
   sendMessage: (text: string) => Promise<void>;
+  sendImagePrompt: (text: string) => Promise<void>;
   retry: () => Promise<void>;
   regenerate: () => Promise<void>;
   editUserMessage: (messageId: string, text: string) => void;
@@ -68,6 +73,7 @@ export function useChat(): UseChatResult {
 
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [generationMode, setGenerationMode] = useState<GenerationMode | null>(null);
   const [error, setError] = useState<FriendlyError | null>(null);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
   const [responseLength, setResponseLengthState] = useState<ResponseLength>(readResponseLength);
@@ -76,6 +82,7 @@ export function useChat(): UseChatResult {
   const abortRef = useRef<AbortController | null>(null);
   /** Length used by the most recent request — retry/regenerate reuse it. */
   const lastLengthRef = useRef<ResponseLength>(readResponseLength());
+  const lastFailedModeRef = useRef<GenerationMode>("chat");
 
   const updateChats = useCallback((updater: (prev: StoredChat[]) => StoredChat[]) => {
     const saved = saveChats(updater(chatsRef.current));
@@ -183,6 +190,7 @@ export function useChat(): UseChatResult {
       const controller = new AbortController();
       abortRef.current = controller;
       setIsGenerating(true);
+      setGenerationMode("chat");
       setError(null);
 
       const aiMessageId = createId();
@@ -360,15 +368,76 @@ export function useChat(): UseChatResult {
         // Error: discard the partial AI message so Retry can resend cleanly.
         discard();
         setError(friendly);
+        lastFailedModeRef.current = "chat";
         setLastFailedPrompt(promptText);
       } finally {
         controller.signal.removeEventListener("abort", onAbort);
         stopTimer();
         if (abortRef.current === controller) abortRef.current = null;
         setIsGenerating(false);
+        setGenerationMode(null);
       }
     },
     [syncChat, updateChats],
+  );
+
+  const runImageGeneration = useCallback(
+    async (chatId: string, promptText: string) => {
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setIsGenerating(true);
+      setGenerationMode("image");
+      setError(null);
+
+      const aiMessageId = createId();
+      const aiCreatedAt = Date.now();
+
+      try {
+        const image = await generateImageRemote(session.id, chatId, aiMessageId, promptText, {
+          sessionExpiresAt: session.expiresAt,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) {
+          setLastFailedPrompt(null);
+          return;
+        }
+
+        const target = chatsRef.current.find((c) => c.id === chatId);
+        if (!target) return;
+        const imageMessage: Message = {
+          id: aiMessageId,
+          role: "model",
+          text: "",
+          createdAt: aiCreatedAt,
+          image,
+        };
+        const updated: StoredChat = touchChat({
+          ...target,
+          messages: [...target.messages, imageMessage],
+        });
+        updateChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
+        syncChat(updated);
+        setLastFailedPrompt(null);
+      } catch (err) {
+        if (controller.signal.aborted) {
+          setLastFailedPrompt(null);
+          return;
+        }
+        const friendly = toFriendlyImageError(err);
+        if (friendly.kind === "aborted") {
+          setLastFailedPrompt(null);
+          return;
+        }
+        setError(friendly);
+        lastFailedModeRef.current = "image";
+        setLastFailedPrompt(promptText);
+      } finally {
+        if (abortRef.current === controller) abortRef.current = null;
+        setIsGenerating(false);
+        setGenerationMode(null);
+      }
+    },
+    [session.expiresAt, session.id, syncChat, updateChats],
   );
 
   const sendMessage = useCallback(
@@ -422,8 +491,66 @@ export function useChat(): UseChatResult {
     [activeChatId, isGenerating, responseLength, runGeneration, syncChat, updateChats],
   );
 
+  const sendImagePrompt = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text || isGenerating) return;
+
+      let chatId = activeChatId;
+
+      if (!chatId) {
+        const now = Date.now();
+        const base = emptyChat();
+        const userMessage: Message = {
+          id: createId(),
+          role: "user",
+          text,
+          createdAt: now,
+          imagePrompt: true,
+        };
+        const created: StoredChat = toStoredChat({
+          ...base,
+          title: generateChatTitle(text),
+          messages: [userMessage],
+          createdAt: now,
+          updatedAt: now,
+        });
+        updateChats((prev) => [created, ...prev]);
+        syncChat(created);
+        setActiveChatId(created.id);
+        await runImageGeneration(created.id, text);
+        return;
+      }
+
+      const current = chatsRef.current.find((c) => c.id === chatId);
+      if (!current) return;
+      const priorMessages = current.messages;
+      const userMessage: Message = {
+        id: createId(),
+        role: "user",
+        text,
+        createdAt: Date.now(),
+        imagePrompt: true,
+      };
+      const isFirstUserMessage = priorMessages.filter((m) => m.role === "user").length === 0;
+      const updated: StoredChat = touchChat({
+        ...current,
+        title: isFirstUserMessage ? generateChatTitle(text) : current.title,
+        messages: [...priorMessages, userMessage],
+      });
+      updateChats((prev) => prev.map((c) => (c.id === chatId ? updated : c)));
+      syncChat(updated);
+      await runImageGeneration(chatId, text);
+    },
+    [activeChatId, isGenerating, runImageGeneration, syncChat, updateChats],
+  );
+
   const retry = useCallback(async () => {
     if (isGenerating || !lastFailedPrompt || !activeChatId) return;
+    if (lastFailedModeRef.current === "image") {
+      await runImageGeneration(activeChatId, lastFailedPrompt);
+      return;
+    }
     const current = chatsRef.current.find((c) => c.id === activeChatId);
     const messages = current?.messages ?? [];
     // The failed user prompt is already the trailing message — exclude it
@@ -435,7 +562,7 @@ export function useChat(): UseChatResult {
         ? messages.slice(0, -1)
         : messages;
     await runGeneration(activeChatId, lastFailedPrompt, history, lastLengthRef.current);
-  }, [activeChatId, isGenerating, lastFailedPrompt, runGeneration]);
+  }, [activeChatId, isGenerating, lastFailedPrompt, runGeneration, runImageGeneration]);
 
   const regenerate = useCallback(async () => {
     if (isGenerating || !activeChatId) return;
@@ -446,7 +573,8 @@ export function useChat(): UseChatResult {
     let idx = messages.length - 1;
     while (idx >= 0 && messages[idx].role !== "user") idx--;
     if (idx < 0) return;
-    const prompt = messages[idx].text;
+    const promptMessage = messages[idx];
+    const prompt = promptMessage.text;
     const history = messages.slice(0, idx);
     const trimmed: StoredChat = touchChat({
       ...current,
@@ -454,8 +582,12 @@ export function useChat(): UseChatResult {
     });
     updateChats((prev) => prev.map((c) => (c.id === activeChatId ? trimmed : c)));
     syncChat(trimmed);
+    if (promptMessage.imagePrompt) {
+      await runImageGeneration(activeChatId, prompt);
+      return;
+    }
     await runGeneration(activeChatId, prompt, history, lastLengthRef.current);
-  }, [activeChatId, isGenerating, runGeneration, syncChat, updateChats]);
+  }, [activeChatId, isGenerating, runGeneration, runImageGeneration, syncChat, updateChats]);
 
   /** Edit a previous user question and regenerate from that point. */
   const editUserMessage = useCallback(
@@ -469,12 +601,14 @@ export function useChat(): UseChatResult {
       );
       if (idx < 0) return;
 
+      const original = current.messages[idx];
       const history = current.messages.slice(0, idx);
       const editedMessage: Message = {
         id: messageId,
         role: "user",
         text,
         createdAt: Date.now(),
+        ...(original.imagePrompt ? { imagePrompt: true } : {}),
       };
       const updated: StoredChat = touchChat({
         ...current,
@@ -482,10 +616,22 @@ export function useChat(): UseChatResult {
       });
       updateChats((prev) => prev.map((c) => (c.id === activeChatId ? updated : c)));
       syncChat(updated);
+      if (original.imagePrompt) {
+        void runImageGeneration(activeChatId, text);
+        return;
+      }
       lastLengthRef.current = responseLength;
       void runGeneration(activeChatId, text, history, responseLength);
     },
-    [activeChatId, isGenerating, responseLength, runGeneration, syncChat, updateChats],
+    [
+      activeChatId,
+      isGenerating,
+      responseLength,
+      runGeneration,
+      runImageGeneration,
+      syncChat,
+      updateChats,
+    ],
   );
 
   /** Ask the same previous question again, discarding later replies. */
@@ -499,13 +645,15 @@ export function useChat(): UseChatResult {
       );
       if (idx < 0) return;
 
-      const question = current.messages[idx].text;
+      const original = current.messages[idx];
+      const question = original.text;
       const history = current.messages.slice(0, idx);
       const reasked: Message = {
         id: createId(),
         role: "user",
         text: question,
         createdAt: Date.now(),
+        ...(original.imagePrompt ? { imagePrompt: true } : {}),
       };
       const updated: StoredChat = touchChat({
         ...current,
@@ -513,10 +661,22 @@ export function useChat(): UseChatResult {
       });
       updateChats((prev) => prev.map((c) => (c.id === activeChatId ? updated : c)));
       syncChat(updated);
+      if (original.imagePrompt) {
+        void runImageGeneration(activeChatId, question);
+        return;
+      }
       lastLengthRef.current = responseLength;
       void runGeneration(activeChatId, question, history, responseLength);
     },
-    [activeChatId, isGenerating, responseLength, runGeneration, syncChat, updateChats],
+    [
+      activeChatId,
+      isGenerating,
+      responseLength,
+      runGeneration,
+      runImageGeneration,
+      syncChat,
+      updateChats,
+    ],
   );
 
   /** Rename a chat title and persist it locally + to MongoDB. */
@@ -543,6 +703,7 @@ export function useChat(): UseChatResult {
     setError(null);
     setLastFailedPrompt(null);
     setIsGenerating(false);
+    setGenerationMode(null);
   }, [stopGeneration]);
 
   const selectChat = useCallback(
@@ -576,6 +737,7 @@ export function useChat(): UseChatResult {
     setError(null);
     setLastFailedPrompt(null);
     setIsGenerating(false);
+    setGenerationMode(null);
     trackSync(clearChatsRemote(session.id));
   }, [session.id, stopGeneration, trackSync]);
 
@@ -586,6 +748,7 @@ export function useChat(): UseChatResult {
     activeChat,
     activeChatId,
     isGenerating,
+    generationMode,
     error,
     lastFailedPrompt,
     responseLength,
@@ -593,6 +756,7 @@ export function useChat(): UseChatResult {
     session,
     syncStatus,
     sendMessage,
+    sendImagePrompt,
     retry,
     regenerate,
     editUserMessage,

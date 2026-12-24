@@ -1,19 +1,27 @@
 import { useEffect, useRef, useState } from "react";
 import { MessageSquareText, Pencil } from "lucide-react";
-import type { FriendlyError, ResponseLength, StoredChat } from "../../types/chat";
+import type {
+  FriendlyError,
+  GenerationMode,
+  ResponseLength,
+  StoredChat,
+} from "../../types/chat";
 import { ChatInput } from "./ChatInput";
 import { EmptyState } from "./EmptyState";
 import { MessageList } from "./MessageList";
 
 interface ChatContainerProps {
   activeChat: StoredChat | null;
+  sessionId: string;
   isGenerating: boolean;
+  generationMode: GenerationMode | null;
   error: FriendlyError | null;
   length: ResponseLength;
   onLengthChange: (length: ResponseLength) => void;
   pendingQuote: { id: number; text: string } | null;
   onQuoteConsumed: () => void;
   onSend: (text: string) => void;
+  onSendImage: (text: string) => void;
   onStop: () => void;
   onRetry: () => void;
   onRegenerate: () => void;
@@ -26,13 +34,16 @@ interface ChatContainerProps {
 
 export function ChatContainer({
   activeChat,
+  sessionId,
   isGenerating,
+  generationMode,
   error,
   length,
   onLengthChange,
   pendingQuote,
   onQuoteConsumed,
   onSend,
+  onSendImage,
   onStop,
   onRetry,
   onRegenerate,
@@ -145,7 +156,9 @@ export function ChatContainer({
       ) : (
         <MessageList
           messages={messages}
+          sessionId={sessionId}
           isGenerating={isGenerating}
+          generationMode={generationMode}
           error={error}
           onRetry={onRetry}
           onRegenerate={onRegenerate}
@@ -157,6 +170,7 @@ export function ChatContainer({
       )}
       <ChatInput
         onSend={onSend}
+        onSendImage={onSendImage}
         onStop={onStop}
         isGenerating={isGenerating}
         length={length}
@@ -165,8 +179,8 @@ export function ChatContainer({
         onQuoteConsumed={onQuoteConsumed}
       />
       <p className="privacy-note" role="note">
-        Chats and AI replies are saved to the database with your session ID · Sessions reset
-        every 24 hours.
+        Chats, AI replies, and generated images are saved to the database with your session ID ·
+        Sessions reset every 24 hours.
       </p>
     </main>
   );

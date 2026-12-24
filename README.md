@@ -1,10 +1,11 @@
 # Kand - CB — Document-style AI Chat Workspace
 
-A clean, Google Docs-inspired text chatbot built with **React + TypeScript + Vite**, the **Groq API** (OpenAI-compatible Chat Completions), and a small **Express + MongoDB** API that stores every chat and AI reply for each browser session.
+A clean, Google Docs-inspired AI chat and image workspace built with **React + TypeScript + Vite**, the **Groq API** (OpenAI-compatible Chat Completions), a **Cloudflare Worker** image generator, and a small **Express + MongoDB** API that stores every chat, reply, and generated image for each browser session.
 
 ## Features
 
-- Text-only chat (no images, voice, files, or video)
+- Chat with AI or switch the composer to **Image** mode to create a 1024×1024 AI image with FLUX.1 [schnell]
+- Generated images are stored in MongoDB and reload with their chat; includes copy-prompt, download, edit-prompt, and regenerate actions
 - Groq responses via the OpenAI-compatible Chat Completions API (`https://api.groq.com/openai/v1/chat/completions`)
 - Markdown responses: headings, lists, tables, bold/italic, links, inline code + code blocks with copy button + language label
 - Animated AI skeleton while generating; duplicate submits blocked
@@ -54,7 +55,7 @@ src/
 │       └── SettingsModal.tsx
 ├── services/
 │   ├── groq.ts            # Groq API logic only (no UI)
-│   └── api.ts             # MongoDB API client (sessions, chats, messages)
+│   └── api.ts             # MongoDB API client (sessions, chats, messages, images)
 ├── hooks/
 │   ├── useChat.ts
 │   ├── useLocalStorage.ts
@@ -102,6 +103,10 @@ VITE_API_BASE_URL=
 MONGODB_URI=mongodb://user:password@host1:27017,host2:27017,host3:27017/?ssl=true&replicaSet=atlas-xxxxxx-shard-0&authSource=admin
 MONGODB_DB_NAME=kand_cb
 PORT=8787
+
+# Image generation (server only)
+IMAGE_API_URL=https://kand-cb.codngwthubaid.workers.dev/
+IMAGE_API_KEY=your_cloudflare_worker_api_key_here
 ```
 
 `.env` is git-ignored (never commit it).
@@ -142,6 +147,8 @@ Vercel can host the Vite frontend, but **it does not run `server/index.js`**. Th
 - Environment variables:
   - `MONGODB_URI` — your MongoDB connection string
   - `MONGODB_DB_NAME` — usually `kand_cb`
+  - `IMAGE_API_URL` — `https://kand-cb.codngwthubaid.workers.dev/`
+  - `IMAGE_API_KEY` — the Cloudflare Worker's `API_KEY` secret (sent only from the backend)
   - `PORT` — only if the host requires it; otherwise the platform-provided value is used
 - In MongoDB Atlas, allow the host's egress IPs (or `0.0.0.0/0` for testing).
 - Confirm `https://YOUR-API-HOST/api/health` returns `{"ok":true,"db":"connected"}`.
@@ -156,7 +163,7 @@ VITE_API_BASE_URL=https://YOUR-API-HOST
 ```
 
 - Use the API origin **without a trailing slash** and without `/api`.
-- `MONGODB_URI` must **not** be added to Vercel — the frontend never connects to MongoDB.
+- `MONGODB_URI` and `IMAGE_API_KEY` must **not** be added to Vercel — only the backend talks to MongoDB and the image worker.
 - Vite embeds `VITE_*` values at build time, so **redeploy after changing them**.
 - If the frontend and API share a host, leave `VITE_API_BASE_URL` empty.
 
@@ -177,6 +184,15 @@ This means the browser could not reach `/api/sessions` or `/api/chats`.
 4. (Recommended) Set spend/rate limits on the key in the Groq console and monitor usage.
 5. Restart `npm run dev` after changing `.env`.
 
+## Image generation
+
+- Switch the composer from **Chat** to **Image**, type a prompt, and press **Create**.
+- The browser calls the Express backend (`POST /api/images/generate`), which calls the Cloudflare Worker with `Authorization: Bearer IMAGE_API_KEY` and `{ "prompt": "..." }`.
+- The JPEG bytes returned by the worker are stored in the MongoDB `images` collection as BSON `Binary`, keyed by `sessionId`, `chatId`, and `messageId`.
+- The chat message stores only image metadata (`id`, `prompt`, `mimeType`) and the browser loads the image through `GET /api/images/:imageId?sessionId=...`.
+- Deleting a chat or clearing all chats also deletes its stored images.
+- The worker key never reaches the browser, so the feature works on a separate-origin frontend (Vercel + Render) without exposing `IMAGE_API_KEY`.
+
 ## MongoDB persistence (session-scoped)
 
 - There are no user accounts. On first load the browser generates a random **session id** stored in `localStorage` for **24 hours**.
@@ -184,14 +200,17 @@ This means the browser could not reach `/api/sessions` or `/api/chats`.
 - Collections:
   - `sessions` — `{ sessionId, createdAt, updatedAt, lastSeenAt, expiresAt, userAgent }`
   - `chats` — `{ sessionId, chatId, title, createdAt, updatedAt, expiresAt, syncedAt }`
-  - `messages` — `{ sessionId, chatId, messageId, role, text, createdAt, position, syncedAt }`
+  - `messages` — `{ sessionId, chatId, messageId, role, text, image?, imagePrompt?, createdAt, position, syncedAt }`
+  - `images` — `{ imageId, sessionId, chatId, messageId, prompt, mimeType, data, createdAt, expiresAt }` (JPEG bytes stored as BSON `Binary`)
 - API routes:
   - `POST /api/sessions` — register/refresh the session
   - `GET /api/chats?sessionId=...` — all chats + messages for a session
   - `PUT /api/chats/:chatId` — upsert a chat and sync its messages
   - `POST /api/chats/:chatId/messages` — append/update a single message
-  - `DELETE /api/chats/:chatId?sessionId=...` — delete one chat + its messages
-  - `DELETE /api/chats?sessionId=...` — delete all chats for a session
+  - `DELETE /api/chats/:chatId?sessionId=...` — delete one chat + its messages and images
+  - `DELETE /api/chats?sessionId=...` — delete all chats for a session (including images)
+  - `POST /api/images/generate` — call the image worker, store the image in MongoDB, return image metadata
+  - `GET /api/images/:imageId?sessionId=...` — serve a stored image to its owning session
   - `GET /api/health` — health check
 - After 24 hours the browser rotates to a fresh session id. Previous chats stay in MongoDB under their original session id.
 - `localStorage` remains as an offline cache; if the API is unreachable the UI shows "Offline · saved locally" and resyncs on the next message.
@@ -201,7 +220,7 @@ This means the browser could not reach `/api/sessions` or `/api/chats`.
 
 > `VITE_GROQ_API_KEY` is **bundled into the client JavaScript** and is visible to anyone who opens your site. A Vite `VITE_*` variable is configuration, **not** a secret. Set tight spend/rate limits and rotate the key if it leaks.
 >
-> `MONGODB_URI` is server-only and never sent to the browser. Keep `.env` out of version control and rotate database credentials if they are shared publicly.
+> `MONGODB_URI` and `IMAGE_API_KEY` are server-only and never sent to the browser. Keep `.env` out of version control and rotate database credentials or the worker key if they are shared publicly.
 
 ## Code quality
 

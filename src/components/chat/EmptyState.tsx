@@ -20,9 +20,10 @@ export function EmptyState({ onSuggestion }: EmptyStateProps) {
         </span>
       </div>
       <h2 className="empty-title">Kand - CB</h2>
-      <p className="empty-subtitle">Your clean, document-style AI chat workspace.</p>
+      <p className="empty-subtitle">Your clean, document-style AI chat and image workspace.</p>
       <p className="empty-hint">
-        Select any text in a reply to ask about it · Type a message below to start.
+        Ask a question, or switch to <strong>Image</strong> to create a picture · Select any text
+        in a reply to ask about it.
       </p>
       {onSuggestion && (
         <div className="suggestion-list" aria-label="Suggested prompts">

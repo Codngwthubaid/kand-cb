@@ -83,13 +83,16 @@ export default function App() {
         <div className={`sidebar-desktop${sidebarCollapsed ? " hidden" : ""}`}>{sidebar}</div>
         <ChatContainer
           activeChat={chat.activeChat}
+          sessionId={chat.session.id}
           isGenerating={chat.isGenerating}
+          generationMode={chat.generationMode}
           error={chat.error}
           length={chat.responseLength}
           onLengthChange={chat.setResponseLength}
           pendingQuote={pendingQuote}
           onQuoteConsumed={handleQuoteConsumed}
           onSend={chat.sendMessage}
+          onSendImage={chat.sendImagePrompt}
           onStop={chat.stopGeneration}
           onRetry={chat.retry}
           onRegenerate={chat.regenerate}

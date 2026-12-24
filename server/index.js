@@ -8,12 +8,14 @@
  * Collections:
  *   sessions  { sessionId, createdAt, updatedAt, expiresAt, lastSeenAt, userAgent }
  *   chats     { sessionId, chatId, title, createdAt, updatedAt, expiresAt, syncedAt }
- *   messages  { sessionId, chatId, messageId, role, text, createdAt, position, syncedAt }
+ *   messages  { sessionId, chatId, messageId, role, text, image?, imagePrompt?, createdAt, position, syncedAt }
+ *   images    { imageId, sessionId, chatId, messageId, prompt, mimeType, data, createdAt, expiresAt }
  */
 
 import "dotenv/config";
 import express from "express";
-import { MongoClient } from "mongodb";
+import { Binary, MongoClient } from "mongodb";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
@@ -24,9 +26,16 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const PORT = Number(process.env.PORT) || 8787;
 const MONGODB_URI = (process.env.MONGODB_URI || "").trim();
 const MONGODB_DB_NAME = (process.env.MONGODB_DB_NAME || "kand_cb").trim();
+const IMAGE_API_URL = (
+  process.env.IMAGE_API_URL || "https://kand-cb.codngwthubaid.workers.dev/"
+).trim();
+const IMAGE_API_KEY = (process.env.IMAGE_API_KEY || "").trim();
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 const CHAT_TTL_MS = 24 * 60 * 60 * 1000;
+const IMAGE_GENERATION_TIMEOUT_MS = 120_000;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_IMAGE_PROMPT_LENGTH = 2048;
 
 if (!MONGODB_URI) {
   console.error("[server] MONGODB_URI is missing. Add it to .env (see .env.example).");
@@ -41,6 +50,7 @@ let db;
 let sessions;
 let chats;
 let messages;
+let images;
 
 /** Strip quotes/whitespace and reject values that are too long to be ids. */
 function cleanId(value, maxLength = 128) {
@@ -63,6 +73,16 @@ function normalizeRole(role) {
   return role === "user" ? "user" : "model";
 }
 
+function normalizeImage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const imageId = cleanId(raw.id ?? raw.imageId);
+  if (!imageId) return null;
+  const prompt = cleanText(typeof raw.prompt === "string" ? raw.prompt : "", MAX_IMAGE_PROMPT_LENGTH);
+  const mimeType =
+    cleanText(typeof raw.mimeType === "string" ? raw.mimeType : "image/jpeg", 100) || "image/jpeg";
+  return { imageId, prompt, mimeType };
+}
+
 function normalizeMessages(rawMessages) {
   if (!Array.isArray(rawMessages)) return [];
   const out = [];
@@ -71,16 +91,72 @@ function normalizeMessages(rawMessages) {
     if (!raw || typeof raw !== "object") continue;
     const messageId = cleanId(raw.id ?? raw.messageId);
     const text = cleanText(raw.text);
-    if (!messageId || !text) continue;
+    const image = normalizeImage(raw.image);
+    if (!messageId || (!text && !image)) continue;
     out.push({
       messageId,
       role: normalizeRole(raw.role),
       text,
       createdAt: toFiniteNumber(raw.createdAt, Date.now()),
       position: i,
+      image,
+      imagePrompt: raw.imagePrompt === true,
     });
   }
   return out;
+}
+
+function buildMessageUpdate(sessionId, chatId, m, position, now) {
+  const set = {
+    sessionId,
+    chatId,
+    messageId: m.messageId,
+    role: m.role,
+    text: m.text,
+    createdAt: m.createdAt,
+    position,
+    syncedAt: now,
+  };
+  const unset = {};
+
+  if (m.image) {
+    set.image = {
+      id: m.image.imageId ?? m.image.id,
+      prompt: m.image.prompt ?? "",
+      mimeType: m.image.mimeType ?? "image/jpeg",
+    };
+  } else {
+    unset.image = "";
+  }
+
+  if (m.imagePrompt) {
+    set.imagePrompt = true;
+  } else {
+    unset.imagePrompt = "";
+  }
+
+  return {
+    $set: set,
+    ...(Object.keys(unset).length > 0 ? { $unset: unset } : {}),
+  };
+}
+
+function serializeMessage(m) {
+  const image = m.image
+    ? {
+        id: m.image.id ?? m.image.imageId,
+        prompt: m.image.prompt ?? "",
+        mimeType: m.image.mimeType ?? "image/jpeg",
+      }
+    : null;
+  return {
+    id: m.messageId ?? m.id,
+    role: normalizeRole(m.role),
+    text: m.text ?? "",
+    createdAt: m.createdAt,
+    ...(image ? { image } : {}),
+    ...(m.imagePrompt ? { imagePrompt: true } : {}),
+  };
 }
 
 async function ensureIndexes() {
@@ -91,6 +167,9 @@ async function ensureIndexes() {
     chats.createIndex({ sessionId: 1, updatedAt: -1 }),
     messages.createIndex({ sessionId: 1, chatId: 1, messageId: 1 }, { unique: true }),
     messages.createIndex({ sessionId: 1, createdAt: 1 }),
+    images.createIndex({ imageId: 1 }, { unique: true }),
+    images.createIndex({ sessionId: 1, chatId: 1 }),
+    images.createIndex({ sessionId: 1, createdAt: 1 }),
   ]);
 }
 
@@ -100,6 +179,7 @@ async function connectDb() {
   sessions = db.collection("sessions");
   chats = db.collection("chats");
   messages = db.collection("messages");
+  images = db.collection("images");
   await db.command({ ping: 1 });
   await ensureIndexes();
   console.log(`[server] Connected to MongoDB database "${MONGODB_DB_NAME}"`);
@@ -156,18 +236,7 @@ async function upsertChatDocument(sessionId, chatId, body, req) {
     const ops = normalizedMessages.map((m) => ({
       updateOne: {
         filter: { sessionId, chatId, messageId: m.messageId },
-        update: {
-          $set: {
-            sessionId,
-            chatId,
-            messageId: m.messageId,
-            role: m.role,
-            text: m.text,
-            createdAt: m.createdAt,
-            position: m.position,
-            syncedAt: now,
-          },
-        },
+        update: buildMessageUpdate(sessionId, chatId, m, m.position, now),
         upsert: true,
       },
     }));
@@ -193,9 +262,7 @@ async function upsertChatDocument(sessionId, chatId, body, req) {
     updatedAt,
     expiresAt,
     messages: normalizedMessages.map((m) => ({
-      id: m.messageId,
-      role: m.role,
-      text: m.text,
+      ...serializeMessage(m),
       createdAt: m.createdAt,
     })),
   };
@@ -296,12 +363,7 @@ app.get("/api/chats", requireDb, async (req, res, next) => {
         list = [];
         byChat.set(m.chatId, list);
       }
-      list.push({
-        id: m.messageId,
-        role: normalizeRole(m.role),
-        text: m.text,
-        createdAt: m.createdAt,
-      });
+      list.push(serializeMessage(m));
     }
 
     res.json({
@@ -347,7 +409,7 @@ app.post("/api/chats/:chatId/messages", requireDb, async (req, res, next) => {
     }
     const normalized = normalizeMessages([message]);
     if (normalized.length === 0) {
-      res.status(400).json({ error: "message.id and message.text are required" });
+      res.status(400).json({ error: "message.id, message.text or message.image is required" });
       return;
     }
     const m = normalized[0];
@@ -355,18 +417,7 @@ app.post("/api/chats/:chatId/messages", requireDb, async (req, res, next) => {
     const count = await messages.countDocuments({ sessionId, chatId });
     await messages.updateOne(
       { sessionId, chatId, messageId: m.messageId },
-      {
-        $set: {
-          sessionId,
-          chatId,
-          messageId: m.messageId,
-          role: m.role,
-          text: m.text,
-          createdAt: m.createdAt,
-          position: count,
-          syncedAt: now,
-        },
-      },
+      buildMessageUpdate(sessionId, chatId, m, count, now),
       { upsert: true },
     );
     await chats.updateOne(
@@ -402,6 +453,7 @@ app.delete("/api/chats/:chatId", requireDb, async (req, res, next) => {
     await Promise.all([
       chats.deleteOne({ sessionId, chatId }),
       messages.deleteMany({ sessionId, chatId }),
+      images.deleteMany({ sessionId, chatId }),
     ]);
     res.json({ ok: true });
   } catch (err) {
@@ -420,8 +472,153 @@ app.delete("/api/chats", requireDb, async (req, res, next) => {
     await Promise.all([
       chats.deleteMany({ sessionId }),
       messages.deleteMany({ sessionId }),
+      images.deleteMany({ sessionId }),
     ]);
     res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+/**
+ * Generate an image through the Cloudflare Worker, then store the JPEG bytes
+ * in MongoDB so it can be reloaded with the chat. The worker API key stays on
+ * the server and is never sent to the browser.
+ */
+app.post("/api/images/generate", requireDb, async (req, res, next) => {
+  try {
+    const sessionId = cleanId(req.body?.sessionId);
+    const chatId = cleanId(req.body?.chatId);
+    const messageId = cleanId(req.body?.messageId);
+    const rawPrompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+
+    if (!sessionId || !chatId || !messageId || !rawPrompt) {
+      res.status(400).json({ error: "sessionId, chatId, messageId and prompt are required" });
+      return;
+    }
+    if (rawPrompt.length > MAX_IMAGE_PROMPT_LENGTH) {
+      res.status(400).json({
+        error: `Prompt is too long (max ${MAX_IMAGE_PROMPT_LENGTH} characters)`,
+      });
+      return;
+    }
+    if (!IMAGE_API_KEY) {
+      res
+        .status(503)
+        .json({ error: "Image generation is not configured on the server (missing IMAGE_API_KEY)" });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), IMAGE_GENERATION_TIMEOUT_MS);
+    let upstream;
+    try {
+      upstream = await fetch(IMAGE_API_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${IMAGE_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ prompt: rawPrompt }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (!upstream.ok) {
+      let details = "";
+      try {
+        const data = await upstream.json();
+        if (data && typeof data === "object" && typeof data.error === "string") {
+          details = data.error;
+        }
+      } catch {
+        // Upstream did not return JSON — keep the status-only message.
+      }
+      console.error(
+        `[server] Image API failed (${upstream.status})${details ? `: ${details}` : ""}`,
+      );
+      const unauthorized = upstream.status === 401 || upstream.status === 403;
+      res.status(502).json({
+        error: unauthorized
+          ? "The image service rejected the server's API key"
+          : details || `Image service returned status ${upstream.status}`,
+      });
+      return;
+    }
+
+    const contentType = (upstream.headers.get("content-type") || "image/jpeg")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    const mimeType = contentType.startsWith("image/") ? contentType : "";
+    if (!mimeType) {
+      res.status(502).json({ error: "Image service returned a non-image response" });
+      return;
+    }
+
+    const bytes = Buffer.from(await upstream.arrayBuffer());
+    if (bytes.length === 0) {
+      res.status(502).json({ error: "Image service returned an empty image" });
+      return;
+    }
+    if (bytes.length > MAX_IMAGE_BYTES) {
+      res.status(413).json({ error: "Generated image is too large to store" });
+      return;
+    }
+
+    const imageId = randomUUID();
+    const now = Date.now();
+    await images.insertOne({
+      imageId,
+      sessionId,
+      chatId,
+      messageId,
+      prompt: rawPrompt,
+      mimeType,
+      data: new Binary(bytes),
+      createdAt: now,
+      expiresAt: now + CHAT_TTL_MS,
+      syncedAt: now,
+    });
+    await touchSession(sessionId, req.body?.sessionExpiresAt, req);
+
+    res.status(201).json({
+      ok: true,
+      image: { id: imageId, prompt: rawPrompt, mimeType },
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      res.status(504).json({ error: "Image generation timed out" });
+      return;
+    }
+    next(err);
+  }
+});
+
+/** Serve a stored generated image to its owning session. */
+app.get("/api/images/:imageId", requireDb, async (req, res, next) => {
+  try {
+    const imageId = cleanId(req.params.imageId);
+    const sessionId = cleanId(req.query?.sessionId);
+    if (!imageId || !sessionId) {
+      res.status(400).json({ error: "imageId and sessionId are required" });
+      return;
+    }
+
+    const doc = await images.findOne({ imageId, sessionId });
+    if (!doc) {
+      res.status(404).json({ error: "Image not found" });
+      return;
+    }
+
+    const bytes = Buffer.isBuffer(doc.data?.buffer)
+      ? doc.data.buffer
+      : Buffer.from(doc.data?.buffer ?? []);
+    res.setHeader("Content-Type", doc.mimeType || "image/jpeg");
+    res.setHeader("Cache-Control", "private, max-age=86400, immutable");
+    res.send(bytes);
   } catch (err) {
     next(err);
   }

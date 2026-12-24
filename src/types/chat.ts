@@ -5,12 +5,26 @@ export type MessageRole = "user" | "model";
 export type ThemePreference = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
 
+/** Metadata for an AI-generated image stored in MongoDB. */
+export interface MessageImage {
+  id: string;
+  prompt: string;
+  mimeType: string;
+}
+
 export interface Message {
   id: string;
   role: MessageRole;
   text: string;
   createdAt: number;
+  /** Present on AI image messages. */
+  image?: MessageImage;
+  /** Marks a user message that asked for an image instead of a text reply. */
+  imagePrompt?: boolean;
 }
+
+/** Composer / generation mode. */
+export type GenerationMode = "chat" | "image";
 
 export interface Chat {
   id: string;

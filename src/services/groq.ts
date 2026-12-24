@@ -250,7 +250,7 @@ export async function sendGroqMessage(
     ...(options.systemPrompt ? [{ role: "system", content: options.systemPrompt }] : []),
     ...history.map((m) => ({
       role: m.role === "model" ? "assistant" : "user",
-      content: m.text,
+      content: m.text || (m.image ? "[Generated image]" : ""),
     })),
     { role: "user", content: currentText },
   ];

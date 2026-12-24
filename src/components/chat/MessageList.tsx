@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, MessageCircleQuestion, RotateCcw, X } from "lucide-react";
-import type { FriendlyError, Message } from "../../types/chat";
+import type { FriendlyError, GenerationMode, Message } from "../../types/chat";
 import { MessageBubble } from "./MessageBubble";
 import { MessageSkeleton } from "./MessageSkeleton";
 
 interface MessageListProps {
   messages: Message[];
+  sessionId: string;
   isGenerating: boolean;
+  generationMode: GenerationMode | null;
   error: FriendlyError | null;
   onRetry: () => void;
   onRegenerate: () => void;
@@ -26,7 +28,9 @@ const MAX_SELECTION_LENGTH = 2000;
 
 export function MessageList({
   messages,
+  sessionId,
   isGenerating,
+  generationMode,
   error,
   onRetry,
   onRegenerate,
@@ -133,6 +137,7 @@ export function MessageList({
           <MessageBubble
             key={m.id}
             message={m}
+            sessionId={sessionId}
             isLastAi={m.id === lastAiId}
             isGenerating={isGenerating}
             isStreaming={m.id === streamingMessageId}
@@ -142,7 +147,9 @@ export function MessageList({
           />
         ))}
 
-        {isGenerating && !streamingMessageId && <MessageSkeleton />}
+        {isGenerating && !streamingMessageId && (
+          <MessageSkeleton mode={generationMode ?? "chat"} />
+        )}
 
         {error && (
           <div className="error-card" role="alert">
@@ -151,11 +158,7 @@ export function MessageList({
             </div>
             <div className="error-body">
               <p className="error-title">{error.title}</p>
-              <p className="error-text">
-                {error.kind === "missing-key" || error.kind === "invalid-key" || error.kind === "quota"
-                  ? `${error.message}`
-                  : "Something went wrong while generating the response. Please try again."}
-              </p>
+              <p className="error-text">{error.message}</p>
               <div className="error-actions">
                 {error.retryable && (
                   <button type="button" className="btn btn-primary btn-sm" onClick={onRetry}>

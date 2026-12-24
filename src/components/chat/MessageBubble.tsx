@@ -1,13 +1,24 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Bot, Check, Copy, Pencil, RotateCcw, User } from "lucide-react";
+import {
+  Bot,
+  Check,
+  Copy,
+  Download,
+  Image as ImageIcon,
+  Pencil,
+  RotateCcw,
+  User,
+} from "lucide-react";
 import type { Message } from "../../types/chat";
+import { imageUrlFor } from "../../services/api";
 import { copyText } from "../../utils/clipboard";
 import { formatClockTime, formatFullDateTime } from "../../utils/date";
 
 interface MessageBubbleProps {
   message: Message;
+  sessionId: string;
   /** True for the latest AI reply — enables the regenerate action. */
   isLastAi?: boolean;
   isGenerating?: boolean;
@@ -92,6 +103,7 @@ function AiMarkdown({ text }: { text: string }) {
 
 export const MessageBubble = memo(function MessageBubble({
   message,
+  sessionId,
   isLastAi = false,
   isGenerating = false,
   isStreaming = false,
@@ -102,8 +114,11 @@ export const MessageBubble = memo(function MessageBubble({
   const [copied, setCopied] = useState(false);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(message.text);
+  const [imageFailed, setImageFailed] = useState(false);
   const editRef = useRef<HTMLTextAreaElement>(null);
   const isUser = message.role === "user";
+  const isImagePrompt = message.imagePrompt === true;
+  const imageUrl = message.image ? imageUrlFor(sessionId, message.image.id) : "";
 
   useEffect(() => {
     if (!editing) return;
@@ -122,11 +137,37 @@ export const MessageBubble = memo(function MessageBubble({
   }, [editing, draft]);
 
   const copyResponse = useCallback(async () => {
-    const ok = await copyText(message.text);
+    const text = message.image ? message.image.prompt : message.text;
+    const ok = await copyText(text);
     if (!ok) return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
-  }, [message.text]);
+  }, [message.image, message.text]);
+
+  const downloadImage = useCallback(async () => {
+    if (!message.image || !imageUrl) return;
+    try {
+      const res = await fetch(imageUrl);
+      if (!res.ok) throw new Error("Image download failed");
+      const blob = await res.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const extension =
+        message.image.mimeType === "image/png"
+          ? "png"
+          : message.image.mimeType === "image/webp"
+            ? "webp"
+            : "jpg";
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = `kand-image-${message.id}.${extension}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(objectUrl);
+    } catch {
+      window.open(imageUrl, "_blank", "noopener,noreferrer");
+    }
+  }, [imageUrl, message.id, message.image]);
 
   const startEdit = useCallback(() => {
     setDraft(message.text);
@@ -164,7 +205,7 @@ export const MessageBubble = memo(function MessageBubble({
                   cancelEdit();
                 }
               }}
-              aria-label="Edit your question"
+              aria-label={isImagePrompt ? "Edit your image prompt" : "Edit your question"}
               rows={1}
             />
             <div className="edit-actions">
@@ -177,7 +218,7 @@ export const MessageBubble = memo(function MessageBubble({
                 onClick={saveEdit}
                 disabled={!draft.trim() || isGenerating}
               >
-                Save &amp; ask
+                {isImagePrompt ? "Save & create" : "Save & ask"}
               </button>
             </div>
           </div>
@@ -191,7 +232,13 @@ export const MessageBubble = memo(function MessageBubble({
     return (
       <div className="message-row user">
         <div className="user-message-wrap">
-          <div className="bubble bubble-user">
+          <div className={`bubble bubble-user${isImagePrompt ? " bubble-user-image-prompt" : ""}`}>
+            {isImagePrompt && (
+              <span className="message-kind-tag">
+                <ImageIcon size={12} aria-hidden="true" />
+                Image prompt
+              </span>
+            )}
             <p className="message-text">{message.text}</p>
             <time
               className="timestamp"
@@ -206,8 +253,16 @@ export const MessageBubble = memo(function MessageBubble({
               type="button"
               className="action-btn"
               onClick={copyResponse}
-              aria-label={copied ? "Question copied" : "Copy question"}
-              title={copied ? "Copied" : "Copy question"}
+              aria-label={
+                copied
+                  ? "Prompt copied"
+                  : isImagePrompt
+                    ? "Copy image prompt"
+                    : "Copy question"
+              }
+              title={
+                copied ? "Copied" : isImagePrompt ? "Copy image prompt" : "Copy question"
+              }
             >
               {copied ? (
                 <Check size={14} aria-hidden="true" />
@@ -221,8 +276,8 @@ export const MessageBubble = memo(function MessageBubble({
                 className="action-btn"
                 onClick={startEdit}
                 disabled={isGenerating}
-                aria-label="Edit question"
-                title="Edit question"
+                aria-label={isImagePrompt ? "Edit image prompt" : "Edit question"}
+                title={isImagePrompt ? "Edit image prompt" : "Edit question"}
               >
                 <Pencil size={14} aria-hidden="true" />
               </button>
@@ -233,8 +288,10 @@ export const MessageBubble = memo(function MessageBubble({
                 className="action-btn"
                 onClick={() => onAskAgain(message.id)}
                 disabled={isGenerating}
-                aria-label="Ask this question again"
-                title="Ask again"
+                aria-label={
+                  isImagePrompt ? "Generate this image again" : "Ask this question again"
+                }
+                title={isImagePrompt ? "Generate this image again" : "Ask again"}
               >
                 <RotateCcw size={14} aria-hidden="true" />
               </button>
@@ -248,6 +305,80 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
         <div className="avatar avatar-user" aria-hidden="true">
           <User size={18} />
+        </div>
+      </div>
+    );
+  }
+
+  if (message.image) {
+    return (
+      <div className="message-row ai">
+        <div className="avatar avatar-ai" aria-hidden="true">
+          <ImageIcon size={16} />
+        </div>
+        <div className="bubble bubble-ai bubble-image">
+          {imageFailed ? (
+            <div className="image-fallback" role="img" aria-label="Generated image unavailable">
+              <ImageIcon size={26} aria-hidden="true" />
+              <span>Image unavailable. Check your connection and reload the chat.</span>
+            </div>
+          ) : (
+            <img
+              className="generated-image"
+              src={imageUrl}
+              alt={message.image.prompt || "Generated image"}
+              loading="lazy"
+              onError={() => setImageFailed(true)}
+            />
+          )}
+          <div className="ai-actions">
+            <button
+              type="button"
+              className="action-btn"
+              onClick={copyResponse}
+              aria-label={copied ? "Prompt copied" : "Copy image prompt"}
+              title={copied ? "Copied" : "Copy image prompt"}
+            >
+              {copied ? (
+                <Check size={15} aria-hidden="true" />
+              ) : (
+                <Copy size={15} aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              className="action-btn"
+              onClick={downloadImage}
+              aria-label="Download image"
+              title="Download image"
+            >
+              <Download size={15} aria-hidden="true" />
+            </button>
+            {isLastAi && onRegenerate && (
+              <button
+                type="button"
+                className="action-btn"
+                onClick={onRegenerate}
+                disabled={isGenerating}
+                aria-label="Regenerate image"
+                title="Regenerate image"
+              >
+                <RotateCcw size={15} aria-hidden="true" />
+              </button>
+            )}
+            <time
+              className="timestamp timestamp-inline"
+              dateTime={new Date(message.createdAt).toISOString()}
+              title={formatFullDateTime(message.createdAt)}
+            >
+              {formatClockTime(message.createdAt)}
+            </time>
+            {copied && (
+              <span className="copied-hint" aria-hidden="true">
+                Copied ✓
+              </span>
+            )}
+          </div>
         </div>
       </div>
     );
